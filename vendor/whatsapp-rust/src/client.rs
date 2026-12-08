@@ -1534,11 +1534,17 @@ impl Client {
 
     /// Determine if a Node should be acknowledged with <ack/>.
     fn should_ack(&self, node: &Node) -> bool {
-        matches!(
-            node.tag.as_ref(),
-            "message" | "receipt" | "notification" | "call"
-        ) && node.attrs.contains_key("id")
-            && node.attrs.contains_key("from")
+        let tag_needs_ack = match node.tag.as_ref() {
+            "message" | "receipt" | "notification" | "call" => true,
+            // Status (story) stanzas: the server holds the rest of the offline queue until
+            // they are acked (upstream `should_ack_stanza`, `StanzaTag::Status`).
+            "status" => !node
+                .attrs
+                .get("from")
+                .is_some_and(|f| f.to_string().ends_with("@newsletter")),
+            _ => false,
+        };
+        tag_needs_ack && node.attrs.contains_key("id") && node.attrs.contains_key("from")
     }
 
     /// Possibly send a deferred ack: either immediately or via spawned task.
@@ -3619,6 +3625,34 @@ mod tests {
         assert!(
             client.should_ack(&notification_node),
             "should_ack must still return TRUE for <notification> stanzas."
+        );
+
+        let mut status_attrs = Attrs::new();
+        status_attrs.insert("from".to_string(), "status@broadcast".to_string());
+        status_attrs.insert("id".to_string(), "STATUS-1".to_string());
+        status_attrs.insert("participant".to_string(), "100000000000001@lid".to_string());
+        status_attrs.insert("type".to_string(), "media".to_string());
+        let status_node = Node::new("status", status_attrs, None);
+        assert!(
+            client.should_ack(&status_node),
+            "<status> must be acked, or the server stalls the offline queue."
+        );
+        let ack = build_ack_node(&status_node, None).expect("status ack");
+        assert_eq!(
+            ack.attrs.get("class").map(|v| v.to_string()).as_deref(),
+            Some("status")
+        );
+        assert_eq!(
+            ack.attrs.get("to").map(|v| v.to_string()).as_deref(),
+            Some("status@broadcast")
+        );
+
+        let mut nl_attrs = Attrs::new();
+        nl_attrs.insert("from".to_string(), "100000000000002@newsletter".to_string());
+        nl_attrs.insert("id".to_string(), "STATUS-2".to_string());
+        assert!(
+            !client.should_ack(&Node::new("status", nl_attrs, None)),
+            "newsletter status stanzas are not acked here."
         );
 
         info!(
