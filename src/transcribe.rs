@@ -186,6 +186,27 @@ impl TranscriptionQueue {
         audio_path: PathBuf,
         options: TranscriptionOptions,
     ) -> Result<String> {
+        self.push(audio_path, options, None).await
+    }
+
+    /// Enqueue a job and return a receiver for its result, with no time limit: the job may wait
+    /// behind others in the queue for as long as that takes.
+    pub async fn submit(
+        &self,
+        audio_path: PathBuf,
+        options: TranscriptionOptions,
+    ) -> Result<(String, oneshot::Receiver<std::result::Result<TranscriptionResult, String>>)> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let job_id = self.push(audio_path, options, Some(reply_tx)).await?;
+        Ok((job_id, reply_rx))
+    }
+
+    async fn push(
+        &self,
+        audio_path: PathBuf,
+        options: TranscriptionOptions,
+        response_tx: Option<oneshot::Sender<std::result::Result<TranscriptionResult, String>>>,
+    ) -> Result<String> {
         let job_id = generate_job_id();
         let now = chrono::Utc::now().timestamp();
         let position = self.queue_counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -212,11 +233,13 @@ impl TranscriptionQueue {
             audio_path,
             options,
             enqueued_at: now,
-            response_tx: None,
+            response_tx,
         };
 
-        self.tx.send(job).await
-            .map_err(|_| anyhow::anyhow!("transcription queue channel closed"))?;
+        if self.tx.send(job).await.is_err() {
+            self.queue_counter.fetch_sub(1, Ordering::Relaxed);
+            anyhow::bail!("transcription queue channel closed");
+        }
 
         Ok(job_id)
     }
@@ -228,39 +251,7 @@ impl TranscriptionQueue {
         options: TranscriptionOptions,
         timeout: Duration,
     ) -> Result<TranscriptionResult> {
-        let job_id = generate_job_id();
-        let now = chrono::Utc::now().timestamp();
-        let position = self.queue_counter.fetch_add(1, Ordering::Relaxed) + 1;
-
-        let (reply_tx, reply_rx) = oneshot::channel();
-
-        {
-            let mut s = self.state.write();
-            if s.job_order.len() >= MAX_JOB_HISTORY {
-                if let Some(old_id) = s.job_order.pop_front() {
-                    s.jobs.remove(&old_id);
-                }
-            }
-            s.job_order.push_back(job_id.clone());
-            s.jobs.insert(
-                job_id.clone(),
-                JobStatus::Queued {
-                    queue_position: position,
-                    enqueued_at: now,
-                },
-            );
-        }
-
-        let job = InternalJob {
-            job_id: job_id.clone(),
-            audio_path,
-            options,
-            enqueued_at: now,
-            response_tx: Some(reply_tx),
-        };
-
-        self.tx.send(job).await
-            .map_err(|_| anyhow::anyhow!("transcription queue channel closed"))?;
+        let (job_id, reply_rx) = self.submit(audio_path, options).await?;
 
         match tokio::time::timeout(timeout, reply_rx).await {
             Ok(Ok(Ok(res))) => Ok(res),
@@ -302,6 +293,116 @@ impl Default for TranscriptionQueue {
     }
 }
 
+/// Whether a Whisper backend (API key or local CLI) is available.
+pub fn whisper_configured() -> bool {
+    local_model_path().is_some()
+        || std::env::var("WHISPER_API_KEY").or_else(|_| std::env::var("OPENAI_API_KEY")).is_ok_and(|k| !k.trim().is_empty())
+        || find_local_whisper_command().is_some()
+}
+
+/// Whether received audio should be transcribed automatically: Whisper is configured and
+/// `WHISPER_AUTO` is not set to `0`, `false` or `off`.
+pub fn auto_transcribe_enabled() -> bool {
+    let off = std::env::var("WHISPER_AUTO")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+        .unwrap_or(false);
+    !off && whisper_configured()
+}
+
+/// Options for automatic transcription: language from `WHISPER_LANGUAGE`, if set.
+fn auto_options() -> TranscriptionOptions {
+    TranscriptionOptions {
+        language: std::env::var("WHISPER_LANGUAGE").ok().filter(|l| !l.trim().is_empty()),
+        ..Default::default()
+    }
+}
+
+/// Transcribe one stored audio message through the queue, save the transcript in the history
+/// table and broadcast a `Transcription` event. Waits as long as the queue needs.
+pub async fn transcribe_message(
+    queue: &TranscriptionQueue,
+    store: &crate::storage::Store,
+    event_tx: &tokio::sync::broadcast::Sender<Arc<crate::bridge_events::BridgeEvent>>,
+    chat_jid: &str,
+    message_id: &str,
+    audio_path: PathBuf,
+    options: TranscriptionOptions,
+) -> Result<TranscriptionResult> {
+    let (_, rx) = queue.submit(audio_path, options).await?;
+    let result = match rx.await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => anyhow::bail!("transcription failed: {e}"),
+        Err(_) => anyhow::bail!("transcription worker dropped the job"),
+    };
+    let text = result.text.trim();
+    if text.is_empty() {
+        return Ok(result);
+    }
+    if let Err(e) = store.set_inbound_transcript(message_id, text).await {
+        warn!(message_id, error = %e, "failed to store transcript");
+    }
+    let _ = event_tx.send(Arc::new(crate::bridge_events::BridgeEvent::Transcription(
+        crate::bridge_events::TranscriptionEvent {
+            chat_jid: chat_jid.to_string(),
+            message_id: message_id.to_string(),
+            text: text.to_string(),
+        },
+    )));
+    Ok(result)
+}
+
+/// Follow the event bus and send every received audio message to the queue (one at a time,
+/// in arrival order). The transcript is stored with the message and broadcast as a
+/// `Transcription` event.
+pub fn spawn_auto_transcriber(
+    queue: Arc<TranscriptionQueue>,
+    store: crate::storage::Store,
+    event_tx: tokio::sync::broadcast::Sender<Arc<crate::bridge_events::BridgeEvent>>,
+) {
+    let mut rx = event_tx.subscribe();
+    tokio::spawn(async move {
+        let mut announced = false;
+        loop {
+            let ev = match rx.recv().await {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    warn!(skipped = n, "auto-transcriber lagged behind the event bus; some audio was not transcribed");
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            let crate::bridge_events::BridgeEvent::Inbound(inbound) = ev.as_ref() else {
+                continue;
+            };
+            let crate::bridge::InboundContent::Audio { data, .. } = &inbound.content else {
+                continue;
+            };
+            if data.is_empty() || !auto_transcribe_enabled() {
+                continue;
+            }
+            if !announced {
+                info!("auto-transcribing received audio with Whisper (set WHISPER_AUTO=0 to turn off)");
+                announced = true;
+            }
+            // Already written by the bridge before the event; returns the existing path.
+            let Some(path) = crate::download::auto_save_inbound_media(&inbound.id, &inbound.content) else {
+                warn!(message_id = %inbound.id, "audio could not be saved; not transcribed");
+                continue;
+            };
+            let (queue, store, event_tx) = (queue.clone(), store.clone(), event_tx.clone());
+            let (chat_jid, message_id) = (inbound.jid.clone(), inbound.id.clone());
+            tokio::spawn(async move {
+                match transcribe_message(&queue, &store, &event_tx, &chat_jid, &message_id, PathBuf::from(path), auto_options())
+                    .await
+                {
+                    Ok(r) => info!(message_id = %message_id, chars = r.text.len(), "audio transcribed"),
+                    Err(e) => warn!(message_id = %message_id, error = %format!("{e:#}"), "audio transcription failed"),
+                }
+            });
+        }
+    });
+}
+
 fn generate_job_id() -> String {
     use rand::RngCore;
     let mut bytes = [0u8; 8];
@@ -320,6 +421,24 @@ async fn execute_whisper_transcription(
         anyhow::bail!("audio file not found: {}", audio_path.display());
     }
 
+    // 0. Local ggml model (whisper.cpp in-process) wins when configured: no API involved.
+    if let Some(model) = local_model_path() {
+        #[cfg(feature = "local-whisper")]
+        {
+            let wav = decode_to_16k_mono(audio_path).await?;
+            let opts = options.clone();
+            return tokio::task::spawn_blocking(move || local::transcribe(&model, &wav, &opts))
+                .await
+                .map_err(|e| anyhow::anyhow!("local whisper task panicked: {e}"))?;
+        }
+        #[cfg(not(feature = "local-whisper"))]
+        anyhow::bail!(
+            "WHISPER_MODEL_PATH is set ({}) but this build has no local Whisper; \
+             build with `--features local-whisper` (scripts/run-daemon.ps1 does it when WHISPER_MODEL_PATH is set)",
+            model.display()
+        );
+    }
+
     // 1. Try OpenAI-compatible API if API key is provided via env
     let api_key = std::env::var("WHISPER_API_KEY")
         .or_else(|_| std::env::var("OPENAI_API_KEY"))
@@ -331,6 +450,24 @@ async fn execute_whisper_transcription(
         let model = options.model.clone()
             .or_else(|| std::env::var("WHISPER_MODEL").ok())
             .unwrap_or_else(|| "whisper-1".to_string());
+
+        // A chat-completions URL: an LLM that takes audio input (e.g. Gemini's
+        // OpenAI-compatible endpoint), which has no `/audio/transcriptions` route.
+        if is_chat_url(&api_url) {
+            let wav = maybe_convert_to_wav(audio_path).await?;
+            if wav.is_none() && !has_extension(audio_path, &["wav", "mp3"]) {
+                anyhow::bail!("chat-completions transcription needs ffmpeg to convert {} to WAV", audio_path.display());
+            }
+            let target = wav.clone().unwrap_or_else(|| audio_path.to_path_buf());
+            let opts = options.clone();
+            let res = tokio::task::spawn_blocking(move || call_chat_transcription(&api_url, &key, &model, &target, &opts))
+                .await
+                .map_err(|e| anyhow::anyhow!("API task panicked: {e}"));
+            if let Some(temp) = wav {
+                let _ = tokio::fs::remove_file(temp).await;
+            }
+            return res?;
+        }
 
         let path_clone = audio_path.to_path_buf();
         let opts = options.clone();
@@ -354,6 +491,195 @@ async fn execute_whisper_transcription(
     )
 }
 
+/// `WHISPER_MODEL_PATH`: a ggml Whisper model for in-process transcription.
+fn local_model_path() -> Option<PathBuf> {
+    std::env::var("WHISPER_MODEL_PATH").ok().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).map(PathBuf::from)
+}
+
+/// Decode any audio to 16 kHz mono f32 samples with ffmpeg (what whisper.cpp wants).
+#[cfg(feature = "local-whisper")]
+async fn decode_to_16k_mono(audio_path: &Path) -> Result<Vec<f32>> {
+    let out = tokio::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-i"])
+        .arg(audio_path)
+        .args(["-ar", "16000", "-ac", "1", "-f", "f32le", "pipe:1"])
+        .output()
+        .await
+        .context("failed to run ffmpeg (needed for local Whisper)")?;
+    if !out.status.success() {
+        anyhow::bail!("ffmpeg could not decode {}: {}", audio_path.display(), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+}
+
+/// whisper.cpp in-process. The model is loaded on first use and kept for later jobs.
+#[cfg(feature = "local-whisper")]
+mod local {
+    use std::path::{Path, PathBuf};
+
+    use anyhow::{Context, Result};
+    use parking_lot::Mutex;
+    use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+
+    use super::TranscriptionOptions;
+
+    static MODEL: Mutex<Option<(PathBuf, WhisperContext)>> = Mutex::new(None);
+
+    pub fn transcribe(model: &Path, samples: &[f32], options: &TranscriptionOptions) -> Result<String> {
+        if samples.is_empty() {
+            return Ok(String::new());
+        }
+        let mut guard = MODEL.lock();
+        if guard.as_ref().map(|(p, _)| p.as_path()) != Some(model) {
+            if !model.is_file() {
+                anyhow::bail!("Whisper model not found: {}", model.display());
+            }
+            let started = std::time::Instant::now();
+            let ctx = WhisperContext::new_with_params(model, WhisperContextParameters::default())
+                .map_err(|e| anyhow::anyhow!("failed to load Whisper model {}: {e}", model.display()))?;
+            tracing::info!(model = %model.display(), ms = started.elapsed().as_millis() as u64, "local Whisper model loaded");
+            *guard = Some((model.to_path_buf(), ctx));
+        }
+        let (_, ctx) = guard.as_ref().expect("model loaded above");
+        let mut state = ctx.create_state().context("failed to create Whisper state")?;
+
+        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        params.set_print_progress(false);
+        params.set_print_special(false);
+        params.set_print_realtime(false);
+        params.set_print_timestamps(false);
+        let threads = std::thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(4);
+        params.set_n_threads(threads.clamp(1, 8));
+        let lang = options.language.as_deref().map(normalize_language);
+        if let Some(l) = lang.as_deref().filter(|l| *l != "auto") {
+            params.set_language(Some(l));
+        }
+        if let Some(p) = options.prompt.as_deref() {
+            params.set_initial_prompt(p);
+        }
+        if let Some(t) = options.temperature {
+            params.set_temperature(t);
+        }
+
+        state.full(params, samples).map_err(|e| anyhow::anyhow!("Whisper inference failed: {e}"))?;
+        let mut text = String::new();
+        for segment in state.as_iter() {
+            text.push_str(&segment.to_string());
+            text.push(' ');
+        }
+        Ok(super::clean_transcript(&text))
+    }
+
+    fn normalize_language(l: &str) -> String {
+        match l.trim().to_ascii_lowercase().as_str() {
+            "pt-br" | "pt-pt" | "portuguese" => "pt".into(),
+            "en-us" | "en-gb" | "english" => "en".into(),
+            "spanish" => "es".into(),
+            other => other.into(),
+        }
+    }
+}
+
+/// Drop Whisper's usual output on silence (`[Música]`, "Obrigado por assistir", ...) and tidy spaces.
+fn clean_transcript(raw: &str) -> String {
+    let mut text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    for tag in ["[Música]", "[música]", "(Música)", "(música)", "[Music]", "[music]", "(music)", "[silence]", "[BLANK_AUDIO]", "♪"] {
+        text = text.replace(tag, "");
+    }
+    let text = text.trim().to_string();
+    let bare: String = text.to_lowercase().chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect();
+    let bare = bare.split_whitespace().collect::<Vec<_>>().join(" ");
+    const SILENCE: [&str; 5] =
+        ["obrigado por assistir", "obrigada por assistir", "thank you for watching", "legendas pela comunidade amaraorg", ""];
+    if SILENCE.contains(&bare.as_str()) {
+        return String::new();
+    }
+    text
+}
+
+fn is_chat_url(url: &str) -> bool {
+    url.trim_end_matches('/').ends_with("/chat/completions")
+}
+
+fn has_extension(path: &Path, exts: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// The instruction sent with the audio to a chat-completions model.
+fn chat_transcription_prompt(options: &TranscriptionOptions) -> String {
+    let mut p = String::from(
+        "Transcribe this audio verbatim, in the language it is spoken. \
+         Answer with only the transcript: no title, quotes, notes or translation. \
+         If there is no speech, answer with nothing.",
+    );
+    if let Some(lang) = &options.language {
+        p.push_str(&format!(" The audio is most likely in language '{lang}'."));
+    }
+    if let Some(hint) = &options.prompt {
+        p.push_str(&format!(" Context: {hint}"));
+    }
+    p
+}
+
+/// Transcribe through an OpenAI-compatible chat-completions endpoint with `input_audio`.
+fn call_chat_transcription(
+    url: &str,
+    api_key: &str,
+    model: &str,
+    audio_path: &Path,
+    options: &TranscriptionOptions,
+) -> Result<String> {
+    use base64::Engine;
+    let bytes = std::fs::read(audio_path)
+        .with_context(|| format!("failed to read audio file {}", audio_path.display()))?;
+    let format = if has_extension(audio_path, &["mp3"]) { "mp3" } else { "wav" };
+    let mut body = serde_json::json!({
+        "model": model,
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "text", "text": chat_transcription_prompt(options) },
+                { "type": "input_audio", "input_audio": {
+                    "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    "format": format,
+                }},
+            ],
+        }],
+    });
+    if let Some(t) = options.temperature {
+        body["temperature"] = serde_json::json!(t);
+    }
+
+    let mut response = ureq::post(url)
+        .header("Authorization", &format!("Bearer {api_key}"))
+        .header("Content-Type", "application/json")
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .send(body.to_string().as_bytes())
+        .map_err(|e| anyhow::anyhow!("transcription request to {url} failed: {e}"))?;
+    let status = response.status();
+    use std::io::Read;
+    let mut resp_str = String::new();
+    response.body_mut().as_reader().read_to_string(&mut resp_str)
+        .context("failed reading transcription response body")?;
+    if !status.is_success() {
+        anyhow::bail!("transcription API returned HTTP {status}: {}", resp_str.chars().take(500).collect::<String>());
+    }
+    parse_chat_transcript(&resp_str)
+}
+
+fn parse_chat_transcript(resp: &str) -> Result<String> {
+    let v: serde_json::Value = serde_json::from_str(resp)
+        .with_context(|| format!("failed parsing transcription response: {resp}"))?;
+    let text = v["choices"][0]["message"]["content"]
+        .as_str()
+        .context("transcription response has no choices[0].message.content")?;
+    Ok(text.trim().to_string())
+}
+
 /// Find a local whisper executable if available.
 fn find_local_whisper_command() -> Option<String> {
     if let Ok(cmd) = std::env::var("WHISPER_CMD") {
@@ -362,7 +688,8 @@ fn find_local_whisper_command() -> Option<String> {
         }
     }
 
-    let candidates = ["whisper-cli", "whisper", "whisper-cpp", "main"];
+    // Not "main": whisper.cpp's old binary name matches unrelated programs on PATH.
+    let candidates = ["whisper-cli", "whisper", "whisper-cpp"];
     for name in candidates {
         #[cfg(windows)]
         let binary_name = format!("{name}.exe");
@@ -497,6 +824,10 @@ async fn call_local_whisper(
     let target_audio = wav_path.as_deref().unwrap_or(audio_path);
 
     let mut cmd = tokio::process::Command::new(whisper_cmd);
+    // whisper.cpp: no timestamps in the output.
+    if !whisper_cmd.to_ascii_lowercase().ends_with("whisper") && !whisper_cmd.to_ascii_lowercase().ends_with("whisper.exe") {
+        cmd.arg("-nt");
+    }
     cmd.arg(target_audio);
 
     if let Some(ref model) = options.model {
@@ -520,7 +851,7 @@ async fn call_local_whisper(
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(stdout.trim().to_string())
+    Ok(clean_transcript(&stdout))
 }
 
 /// Convert audio to 16kHz mono WAV using ffmpeg if available and needed.
@@ -573,6 +904,41 @@ mod tests {
         let overview = queue.overview();
         assert_eq!(overview.queue_depth, 0);
         assert!(!overview.is_processing);
+    }
+
+    #[test]
+    fn test_clean_transcript_drops_silence_markers() {
+        assert_eq!(clean_transcript("  Oi,   tudo bem?\n "), "Oi, tudo bem?");
+        assert_eq!(clean_transcript(" [Música] "), "");
+        assert_eq!(clean_transcript("Obrigado por assistir!"), "");
+        assert_eq!(clean_transcript("[Música] vou ver as datas"), "vou ver as datas");
+    }
+
+    #[test]
+    fn test_chat_backend_detection_and_parsing() {
+        assert!(is_chat_url("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"));
+        assert!(is_chat_url("http://x/v1/chat/completions/"));
+        assert!(!is_chat_url("https://api.openai.com/v1/audio/transcriptions"));
+        let resp = r#"{"choices":[{"message":{"role":"assistant","content":"  oi, tudo bem?\n"}}]}"#;
+        assert_eq!(parse_chat_transcript(resp).unwrap(), "oi, tudo bem?");
+        assert!(parse_chat_transcript(r#"{"error":{"message":"bad"}}"#).is_err());
+        let p = chat_transcription_prompt(&TranscriptionOptions { language: Some("pt".into()), ..Default::default() });
+        assert!(p.contains("'pt'"));
+    }
+
+    /// Live check against the configured backend:
+    /// `TRANSCRIBE_TEST_FILE=path/to/audio.ogg cargo test -p whatsrust --lib live_transcription -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_transcription() {
+        let path = PathBuf::from(std::env::var("TRANSCRIBE_TEST_FILE").expect("set TRANSCRIBE_TEST_FILE"));
+        let queue = TranscriptionQueue::new();
+        let res = queue
+            .enqueue_and_wait(path, auto_options(), Duration::from_secs(120))
+            .await
+            .expect("transcription failed");
+        println!("transcript: {}", res.text);
+        assert!(!res.text.trim().is_empty());
     }
 
     #[test]
