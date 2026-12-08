@@ -12,7 +12,7 @@ Pure Rust WhatsApp bridge. Single binary, no Node.js.
 ## Key Files
 - `src/bridge.rs` — core bridge: events, all message types, typing, groups, polls, presence, delivery receipts, group cache, media download
 - `src/download.rs` — file download manager: auto-saving inbound media, downloading from message IDs or HTTP URLs
-- `src/transcribe.rs` — Whisper audio transcription: single-worker FIFO queue (strictly 1 at a time), OpenAI API, any OpenAI-compatible chat-completions model with audio input (`WHISPER_API_URL` ending in `/chat/completions`, e.g. Gemini) and local CLI backends, ffmpeg conversion; auto-transcriber follows the event bus and transcribes every received audio (off with `WHISPER_AUTO=0`, language via `WHISPER_LANGUAGE`), saves `inbound_messages.transcript` and emits a `transcription` SSE event
+- `src/transcribe.rs` — Whisper audio transcription: single-worker FIFO queue (strictly 1 at a time); backends in order: local whisper.cpp in-process (`WHISPER_MODEL_PATH` ggml model, cargo feature `local-whisper` / `local-whisper-cuda`, model loaded once), OpenAI API, any OpenAI-compatible chat-completions model with audio input (`WHISPER_API_URL` ending in `/chat/completions`, e.g. Gemini) and local CLI backends, ffmpeg conversion; auto-transcriber follows the event bus and transcribes every received audio (off with `WHISPER_AUTO=0`, language via `WHISPER_LANGUAGE`), saves `inbound_messages.transcript` and emits a `transcription` SSE event
 - `src/outbound.rs` — typed outbound ops (17 OpKinds), payload structs, execute_job() builds wa::Message + uploads media
 - `src/bridge_events.rs` — broadcast event bus: BridgeEvent, OutboundStatusEvent, OutboundJobState, DeliveryStatus
 - `src/api.rs` — REST API server (58 endpoints) + SSE streaming + CLI HTTP client
@@ -28,7 +28,7 @@ Pure Rust WhatsApp bridge. Single binary, no Node.js.
 - `crates/whatsrust-pilot/` — companion service (separate binary, own `pilot.db`): history mirror via REST/SSE (`ingest.rs`), LLM triage worker (`triage.rs`, `llm.rs`): project, rolling summary, intent, auto drafts; drafts/digest/chat lookup (`assist.rs`); WhatsApp /commands (`commands.rs`); `/ask` agent jobs: CLI adapters (`agents.rs`), queue + runner in throwaway git worktrees (`jobs.rs`); `/fix` jobs: branch worktree, tests, commit, push, `gh pr create` (`fix.rs`); web UI (`web.rs` + embedded `web/` assets, served on `pilot.bind`); settings editing from the UI saved to `pilot.toml` with `toml_edit`, comments kept (`settings.rs`); audit log page and failed-send records. Setup and usage: `crates/whatsrust-pilot/README.md`. Design: `docs/plans/2026-12-07-whatsrust-pilot-design.md`. Talks to the daemon only over HTTP, never links the bridge or wa-rs
 
 ## Running
-- `scripts/run-daemon.ps1` builds and runs the daemon with `.env` loaded (`-Restart`, `-NoBuild`, `-Release`). The daemon itself does not read `.env`.
+- `scripts/run-daemon.ps1` builds and runs the daemon with `.env` loaded (`-Restart`, `-NoBuild`, `-Release`). Builds with `local-whisper` when `WHISPER_MODEL_PATH` is set (`-Cuda` for GPU). The daemon itself does not read `.env`.
 
 ## Patterns
 - SQLite-first sends: all 17 ops enqueue to SQLite via `enqueue_job()`, worker executes via `execute_job()`

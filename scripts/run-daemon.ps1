@@ -6,15 +6,19 @@
     - Loads KEY=VALUE lines from `.env` in the repo root (variables already set in the shell win).
     - Sets a default RUST_LOG when none is set.
     - Builds the daemon (cargo build), then runs it. Extra arguments go to whatsrust.exe.
+    - With WHISPER_MODEL_PATH set (a ggml model), builds with local Whisper (`local-whisper`
+      feature; `-Cuda` for an NVIDIA GPU).
 
 .EXAMPLE
     .\scripts\run-daemon.ps1            # build (debug) and run
     .\scripts\run-daemon.ps1 -Restart   # stop a running daemon first
     .\scripts\run-daemon.ps1 -NoBuild   # run the last build as is
     .\scripts\run-daemon.ps1 -Release   # optimized build
+    .\scripts\run-daemon.ps1 -Cuda      # local Whisper on the GPU
 #>
 param(
     [switch]$Release,
+    [switch]$Cuda,
     [switch]$NoBuild,
     [switch]$Restart,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$DaemonArgs
@@ -63,6 +67,8 @@ if ($running) {
 if (-not $NoBuild) {
     $cargoArgs = @('build', '-p', 'whatsrust', '--bin', 'whatsrust')
     if ($Release) { $cargoArgs += '--release' }
+    if ($Cuda) { $cargoArgs += @('--features', 'local-whisper-cuda') }
+    elseif ($env:WHISPER_MODEL_PATH) { $cargoArgs += @('--features', 'local-whisper') }
     & cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) { Write-Host 'Build failed.' -ForegroundColor Red; exit $LASTEXITCODE }
 }
@@ -71,6 +77,12 @@ if (-not $NoBuild) {
 $whisperKey = if ($env:WHISPER_API_KEY) { $env:WHISPER_API_KEY } else { $env:OPENAI_API_KEY }
 if ($env:WHISPER_AUTO -in @('0', 'false', 'off', 'no')) {
     Write-Host 'Audio transcription: off (WHISPER_AUTO)' -ForegroundColor DarkGray
+} elseif ($env:WHISPER_MODEL_PATH) {
+    if (-not (Test-Path $env:WHISPER_MODEL_PATH)) {
+        Write-Host "Audio transcription: model not found at $env:WHISPER_MODEL_PATH" -ForegroundColor Red
+    } else {
+        Write-Host "Audio transcription: on (local Whisper, $(Split-Path -Leaf $env:WHISPER_MODEL_PATH))" -ForegroundColor DarkGray
+    }
 } elseif ($whisperKey -or $env:WHISPER_CMD) {
     $url = if ($env:WHISPER_API_URL) { $env:WHISPER_API_URL } else { 'OpenAI Whisper' }
     Write-Host "Audio transcription: on ($url)" -ForegroundColor DarkGray

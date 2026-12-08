@@ -53,6 +53,15 @@ waproto = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = 
 whatsapp-rust-tokio-transport = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = "9fb13a7bb1f91c3e32eccc517db2566068f15f33" }
 whatsapp-rust-ureq-http-client = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = "9fb13a7bb1f91c3e32eccc517db2566068f15f33" }
 
+# Local Whisper (whisper.cpp in-process). Optional: needs cmake and libclang to build.
+whisper-rs = { version = "0.16.0", optional = true }
+
+[features]
+# Transcribe audio on this machine with a ggml model (WHISPER_MODEL_PATH).
+local-whisper = ["dep:whisper-rs"]
+# The same on an NVIDIA GPU (needs the CUDA toolkit).
+local-whisper-cuda = ["local-whisper", "whisper-rs/cuda"]
+
 [profile.release]
 opt-level = "z"
 lto = true

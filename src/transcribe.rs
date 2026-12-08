@@ -295,7 +295,8 @@ impl Default for TranscriptionQueue {
 
 /// Whether a Whisper backend (API key or local CLI) is available.
 pub fn whisper_configured() -> bool {
-    std::env::var("WHISPER_API_KEY").or_else(|_| std::env::var("OPENAI_API_KEY")).is_ok_and(|k| !k.trim().is_empty())
+    local_model_path().is_some()
+        || std::env::var("WHISPER_API_KEY").or_else(|_| std::env::var("OPENAI_API_KEY")).is_ok_and(|k| !k.trim().is_empty())
         || find_local_whisper_command().is_some()
 }
 
@@ -420,6 +421,24 @@ async fn execute_whisper_transcription(
         anyhow::bail!("audio file not found: {}", audio_path.display());
     }
 
+    // 0. Local ggml model (whisper.cpp in-process) wins when configured: no API involved.
+    if let Some(model) = local_model_path() {
+        #[cfg(feature = "local-whisper")]
+        {
+            let wav = decode_to_16k_mono(audio_path).await?;
+            let opts = options.clone();
+            return tokio::task::spawn_blocking(move || local::transcribe(&model, &wav, &opts))
+                .await
+                .map_err(|e| anyhow::anyhow!("local whisper task panicked: {e}"))?;
+        }
+        #[cfg(not(feature = "local-whisper"))]
+        anyhow::bail!(
+            "WHISPER_MODEL_PATH is set ({}) but this build has no local Whisper; \
+             build with `--features local-whisper` (scripts/run-daemon.ps1 does it when WHISPER_MODEL_PATH is set)",
+            model.display()
+        );
+    }
+
     // 1. Try OpenAI-compatible API if API key is provided via env
     let api_key = std::env::var("WHISPER_API_KEY")
         .or_else(|_| std::env::var("OPENAI_API_KEY"))
@@ -470,6 +489,112 @@ async fn execute_whisper_transcription(
         "Whisper is not configured. Please set WHISPER_API_KEY or OPENAI_API_KEY (optional: WHISPER_API_URL, WHISPER_MODEL), \
          or install a local whisper CLI and set WHISPER_CMD (e.g. WHISPER_CMD=whisper-cli)."
     )
+}
+
+/// `WHISPER_MODEL_PATH`: a ggml Whisper model for in-process transcription.
+fn local_model_path() -> Option<PathBuf> {
+    std::env::var("WHISPER_MODEL_PATH").ok().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).map(PathBuf::from)
+}
+
+/// Decode any audio to 16 kHz mono f32 samples with ffmpeg (what whisper.cpp wants).
+#[cfg(feature = "local-whisper")]
+async fn decode_to_16k_mono(audio_path: &Path) -> Result<Vec<f32>> {
+    let out = tokio::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-i"])
+        .arg(audio_path)
+        .args(["-ar", "16000", "-ac", "1", "-f", "f32le", "pipe:1"])
+        .output()
+        .await
+        .context("failed to run ffmpeg (needed for local Whisper)")?;
+    if !out.status.success() {
+        anyhow::bail!("ffmpeg could not decode {}: {}", audio_path.display(), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+}
+
+/// whisper.cpp in-process. The model is loaded on first use and kept for later jobs.
+#[cfg(feature = "local-whisper")]
+mod local {
+    use std::path::{Path, PathBuf};
+
+    use anyhow::{Context, Result};
+    use parking_lot::Mutex;
+    use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+
+    use super::TranscriptionOptions;
+
+    static MODEL: Mutex<Option<(PathBuf, WhisperContext)>> = Mutex::new(None);
+
+    pub fn transcribe(model: &Path, samples: &[f32], options: &TranscriptionOptions) -> Result<String> {
+        if samples.is_empty() {
+            return Ok(String::new());
+        }
+        let mut guard = MODEL.lock();
+        if guard.as_ref().map(|(p, _)| p.as_path()) != Some(model) {
+            if !model.is_file() {
+                anyhow::bail!("Whisper model not found: {}", model.display());
+            }
+            let started = std::time::Instant::now();
+            let ctx = WhisperContext::new_with_params(model, WhisperContextParameters::default())
+                .map_err(|e| anyhow::anyhow!("failed to load Whisper model {}: {e}", model.display()))?;
+            tracing::info!(model = %model.display(), ms = started.elapsed().as_millis() as u64, "local Whisper model loaded");
+            *guard = Some((model.to_path_buf(), ctx));
+        }
+        let (_, ctx) = guard.as_ref().expect("model loaded above");
+        let mut state = ctx.create_state().context("failed to create Whisper state")?;
+
+        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        params.set_print_progress(false);
+        params.set_print_special(false);
+        params.set_print_realtime(false);
+        params.set_print_timestamps(false);
+        let threads = std::thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(4);
+        params.set_n_threads(threads.clamp(1, 8));
+        let lang = options.language.as_deref().map(normalize_language);
+        if let Some(l) = lang.as_deref().filter(|l| *l != "auto") {
+            params.set_language(Some(l));
+        }
+        if let Some(p) = options.prompt.as_deref() {
+            params.set_initial_prompt(p);
+        }
+        if let Some(t) = options.temperature {
+            params.set_temperature(t);
+        }
+
+        state.full(params, samples).map_err(|e| anyhow::anyhow!("Whisper inference failed: {e}"))?;
+        let mut text = String::new();
+        for segment in state.as_iter() {
+            text.push_str(&segment.to_string());
+            text.push(' ');
+        }
+        Ok(super::clean_transcript(&text))
+    }
+
+    fn normalize_language(l: &str) -> String {
+        match l.trim().to_ascii_lowercase().as_str() {
+            "pt-br" | "pt-pt" | "portuguese" => "pt".into(),
+            "en-us" | "en-gb" | "english" => "en".into(),
+            "spanish" => "es".into(),
+            other => other.into(),
+        }
+    }
+}
+
+/// Drop Whisper's usual output on silence (`[Música]`, "Obrigado por assistir", ...) and tidy spaces.
+fn clean_transcript(raw: &str) -> String {
+    let mut text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    for tag in ["[Música]", "[música]", "(Música)", "(música)", "[Music]", "[music]", "(music)", "[silence]", "[BLANK_AUDIO]", "♪"] {
+        text = text.replace(tag, "");
+    }
+    let text = text.trim().to_string();
+    let bare: String = text.to_lowercase().chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect();
+    let bare = bare.split_whitespace().collect::<Vec<_>>().join(" ");
+    const SILENCE: [&str; 5] =
+        ["obrigado por assistir", "obrigada por assistir", "thank you for watching", "legendas pela comunidade amaraorg", ""];
+    if SILENCE.contains(&bare.as_str()) {
+        return String::new();
+    }
+    text
 }
 
 fn is_chat_url(url: &str) -> bool {
@@ -563,7 +688,8 @@ fn find_local_whisper_command() -> Option<String> {
         }
     }
 
-    let candidates = ["whisper-cli", "whisper", "whisper-cpp", "main"];
+    // Not "main": whisper.cpp's old binary name matches unrelated programs on PATH.
+    let candidates = ["whisper-cli", "whisper", "whisper-cpp"];
     for name in candidates {
         #[cfg(windows)]
         let binary_name = format!("{name}.exe");
@@ -698,6 +824,10 @@ async fn call_local_whisper(
     let target_audio = wav_path.as_deref().unwrap_or(audio_path);
 
     let mut cmd = tokio::process::Command::new(whisper_cmd);
+    // whisper.cpp: no timestamps in the output.
+    if !whisper_cmd.to_ascii_lowercase().ends_with("whisper") && !whisper_cmd.to_ascii_lowercase().ends_with("whisper.exe") {
+        cmd.arg("-nt");
+    }
     cmd.arg(target_audio);
 
     if let Some(ref model) = options.model {
@@ -721,7 +851,7 @@ async fn call_local_whisper(
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(stdout.trim().to_string())
+    Ok(clean_transcript(&stdout))
 }
 
 /// Convert audio to 16kHz mono WAV using ffmpeg if available and needed.
@@ -774,6 +904,14 @@ mod tests {
         let overview = queue.overview();
         assert_eq!(overview.queue_depth, 0);
         assert!(!overview.is_processing);
+    }
+
+    #[test]
+    fn test_clean_transcript_drops_silence_markers() {
+        assert_eq!(clean_transcript("  Oi,   tudo bem?\n "), "Oi, tudo bem?");
+        assert_eq!(clean_transcript(" [Música] "), "");
+        assert_eq!(clean_transcript("Obrigado por assistir!"), "");
+        assert_eq!(clean_transcript("[Música] vou ver as datas"), "vou ver as datas");
     }
 
     #[test]
