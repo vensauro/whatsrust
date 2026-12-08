@@ -60,9 +60,7 @@ impl AtomicDedupCache {
                 // Compact order if it grows too far beyond map size (leak from remove/re-admit)
                 if order.len() > self.capacity * 3 {
                     let live_map = &self.map;
-                    order.retain(|(id, gen)| {
-                        live_map.get(id).is_some_and(|e| e.1 == *gen)
-                    });
+                    order.retain(|(id, gen)| live_map.get(id).is_some_and(|e| e.1 == *gen));
                 }
                 true
             }
@@ -154,7 +152,7 @@ mod tests {
         // Remove "a" and re-admit it — now "a" should be the *newest* entry
         cache.remove("a");
         assert!(cache.try_admit("a")); // re-admitted with new generation
-        // Admit "d" — this triggers eviction. Should evict "b" (oldest live), not "a".
+                                       // Admit "d" — this triggers eviction. Should evict "b" (oldest live), not "a".
         cache.try_admit("d");
         assert!(cache.contains("a"), "re-admitted 'a' must survive eviction");
         assert!(cache.contains("d"), "'d' must be present");

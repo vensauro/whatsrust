@@ -161,7 +161,9 @@ pub struct MediaPayload {
     pub is_voice_note: bool,
 }
 
-fn default_true() -> bool { true }
+fn default_true() -> bool {
+    true
+}
 
 /// Payload for location ops.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,9 +305,11 @@ pub async fn execute_job(
     target: &wacore_binary::jid::Jid,
     client: &std::sync::Arc<whatsapp_rust::Client>,
 ) -> anyhow::Result<ExecOutcome> {
-    use whatsapp_rust::download::MediaType;
-    use whatsapp_rust::UploadOptions;
+    use waproto::prelude::{MessageField, ProtoMessage};
+    use waproto::protobuf::Enumeration;
     use waproto::whatsapp as wa;
+    use whatsapp_rust::download::MediaType;
+    use whatsapp_rust::{media, UploadOptions};
 
     let kind = OutboundOpKind::parse_str(&row.op_kind)
         .ok_or_else(|| anyhow::anyhow!("unknown op_kind: {}", row.op_kind))?;
@@ -316,146 +320,144 @@ pub async fn execute_job(
             let has_mentions = !p.mentions.is_empty();
             let has_preview = p.link_preview.is_some();
 
-            let msg = if !has_mentions && !has_preview {
+            let mut msg = wa::Message::default();
+            if !has_mentions && !has_preview {
                 // Simple text — no mentions, no preview
-                wa::Message { conversation: Some(p.text), ..Default::default() }
+                msg.conversation = Some(p.text);
             } else {
                 // Extended text — needed for mentions and/or link preview
-                let context_info = if has_mentions {
-                    Some(Box::new(wa::ContextInfo {
-                        mentioned_jid: p.mentions,
-                        ..Default::default()
-                    }))
-                } else {
-                    None
-                };
-
-                let (matched_text, title, description, jpeg_thumbnail, preview_type) =
-                    if let Some(ref lp) = p.link_preview {
-                        let thumb = lp.thumbnail_b64.as_deref().and_then(|b64| {
-                            use base64::Engine;
-                            base64::engine::general_purpose::STANDARD.decode(b64).ok()
-                        });
-                        let pt = if thumb.is_some() { Some(5) } else { Some(0) }; // 5 = Image
-                        (Some(lp.url.clone()), lp.title.clone(), lp.description.clone(), thumb, pt)
-                    } else {
-                        (None, None, None, None, None)
-                    };
-
-                wa::Message {
-                    extended_text_message: Some(Box::new(wa::message::ExtendedTextMessage {
-                        text: Some(p.text),
-                        matched_text,
-                        title,
-                        description,
-                        jpeg_thumbnail,
-                        preview_type,
-                        context_info,
-                        ..Default::default()
-                    })),
-                    ..Default::default()
+                let mut ext = wa::message::ExtendedTextMessage::default();
+                ext.text = Some(p.text);
+                if has_mentions {
+                    let mut ci = wa::ContextInfo::default();
+                    ci.mentioned_jid = p.mentions;
+                    ext.context_info = MessageField::some(ci);
                 }
-            };
-            let send_result = client.send_message(target.clone(), msg).await
+                if let Some(ref lp) = p.link_preview {
+                    let thumb = lp.thumbnail_b64.as_deref().and_then(|b64| {
+                        use base64::Engine;
+                        base64::engine::general_purpose::STANDARD.decode(b64).ok()
+                    });
+                    ext.preview_type = Some(if thumb.is_some() {
+                        wa::message::extended_text_message::PreviewType::Image
+                    } else {
+                        wa::message::extended_text_message::PreviewType::None
+                    });
+                    ext.matched_text = Some(lp.url.clone());
+                    ext.title = lp.title.clone();
+                    ext.description = lp.description.clone();
+                    ext.jpeg_thumbnail = thumb;
+                }
+                msg.extended_text_message = MessageField::some(ext);
+            }
+            let send_result = client
+                .send_message(target.clone(), msg)
+                .await
                 .map_err(|e| anyhow::anyhow!("send text: {e}"));
             let _ = client.chatstate().send_paused(target).await;
             let result = send_result?;
-            Ok(ExecOutcome { wa_message_id: Some(result.message_id), poll_key: None })
+            Ok(sent(result))
         }
 
         OutboundOpKind::Reply => {
             let p: ReplyPayload = serde_json::from_str(&row.payload_json)?;
+            let mut context_info = wa::ContextInfo::default();
+            context_info.stanza_id = Some(p.reply_to_id);
+            context_info.participant = Some(p.reply_to_sender);
+            context_info.mentioned_jid = p.mentions;
             // Decode quoted message proto from payload_blob if available (for quote header)
-            let quoted_message = if p.has_quoted_message {
-                row.payload_blob.as_ref().and_then(|blob| {
-                    prost::Message::decode(blob.as_slice()).ok().map(Box::new)
-                })
-            } else {
-                None
-            };
-            let context_info = wa::ContextInfo {
-                stanza_id: Some(p.reply_to_id),
-                participant: Some(p.reply_to_sender),
-                quoted_message,
-                mentioned_jid: p.mentions,
-                ..Default::default()
-            };
-            let msg = wa::Message {
-                extended_text_message: Some(Box::new(wa::message::ExtendedTextMessage {
-                    text: Some(p.text),
-                    context_info: Some(Box::new(context_info)),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            };
-            let send_result = client.send_message(target.clone(), msg).await
+            if p.has_quoted_message {
+                if let Some(quoted) = row
+                    .payload_blob
+                    .as_ref()
+                    .and_then(|blob| wa::Message::decode_from_slice(blob).ok())
+                {
+                    context_info.quoted_message = MessageField::some(quoted);
+                }
+            }
+            let mut ext = wa::message::ExtendedTextMessage::default();
+            ext.text = Some(p.text);
+            ext.context_info = MessageField::some(context_info);
+            let mut msg = wa::Message::default();
+            msg.extended_text_message = MessageField::some(ext);
+            let send_result = client
+                .send_message(target.clone(), msg)
+                .await
                 .map_err(|e| anyhow::anyhow!("send reply: {e}"));
             let _ = client.chatstate().send_paused(target).await;
             let result = send_result?;
-            Ok(ExecOutcome { wa_message_id: Some(result.message_id), poll_key: None })
+            Ok(sent(result))
         }
 
         OutboundOpKind::Image | OutboundOpKind::ViewOnceImage => {
             let p: MediaPayload = serde_json::from_str(&row.payload_json)?;
-            let data = row.payload_blob.clone()
+            let data = row
+                .payload_blob
+                .clone()
                 .ok_or_else(|| anyhow::anyhow!("image op missing payload_blob"))?;
             // Extract dimensions + generate thumbnail before upload
             let meta = crate::media_utils::extract_image_meta(&data);
-            let upload = client.upload(data, MediaType::Image, UploadOptions::default()).await
+            let upload = client
+                .upload(data, MediaType::Image, UploadOptions::default())
+                .await
                 .map_err(|e| anyhow::anyhow!("image upload: {e}"))?;
-            let msg = wa::Message {
-                image_message: Some(Box::new(wa::message::ImageMessage {
-                    mimetype: Some(p.mime),
-                    caption: p.caption,
-                    width: meta.as_ref().map(|m| m.width),
-                    height: meta.as_ref().map(|m| m.height),
-                    jpeg_thumbnail: meta.as_ref().map(|m| m.thumbnail.clone()),
-                    url: Some(upload.url),
-                    direct_path: Some(upload.direct_path),
-                    media_key: Some(upload.media_key),
-                    file_enc_sha256: Some(upload.file_enc_sha256),
-                    file_sha256: Some(upload.file_sha256),
-                    file_length: Some(upload.file_length),
-                    view_once: if kind == OutboundOpKind::ViewOnceImage { Some(true) } else { None },
-                    ..Default::default()
-                })),
-                ..Default::default()
-            };
-            let result = client.send_message(target.clone(), msg).await
+            let mut opts = media::ImageOptions::default().with_mimetype(p.mime);
+            if let Some(caption) = p.caption {
+                opts = opts.with_caption(caption);
+            }
+            if let Some(ref m) = meta {
+                opts = opts.with_jpeg_thumbnail(m.thumbnail.clone());
+            }
+            let mut msg = media::image_message(upload, opts);
+            if let Some(img) = msg.image_message.as_option_mut() {
+                img.width = meta.as_ref().map(|m| m.width);
+                img.height = meta.as_ref().map(|m| m.height);
+                if kind == OutboundOpKind::ViewOnceImage {
+                    img.view_once = Some(true);
+                }
+            }
+            let result = client
+                .send_message(target.clone(), msg)
+                .await
                 .map_err(|e| anyhow::anyhow!("send image: {e}"))?;
-            Ok(ExecOutcome { wa_message_id: Some(result.message_id), poll_key: None })
+            Ok(sent(result))
         }
 
         OutboundOpKind::Video | OutboundOpKind::ViewOnceVideo => {
             let p: MediaPayload = serde_json::from_str(&row.payload_json)?;
-            let data = row.payload_blob.clone()
+            let data = row
+                .payload_blob
+                .clone()
                 .ok_or_else(|| anyhow::anyhow!("video op missing payload_blob"))?;
-            let upload = client.upload(data, MediaType::Video, UploadOptions::default()).await
+            let upload = client
+                .upload(data, MediaType::Video, UploadOptions::default())
+                .await
                 .map_err(|e| anyhow::anyhow!("video upload: {e}"))?;
-            let msg = wa::Message {
-                video_message: Some(Box::new(wa::message::VideoMessage {
-                    mimetype: Some(p.mime),
-                    caption: p.caption,
-                    seconds: p.seconds,
-                    url: Some(upload.url),
-                    direct_path: Some(upload.direct_path),
-                    media_key: Some(upload.media_key),
-                    file_enc_sha256: Some(upload.file_enc_sha256),
-                    file_sha256: Some(upload.file_sha256),
-                    file_length: Some(upload.file_length),
-                    view_once: if kind == OutboundOpKind::ViewOnceVideo { Some(true) } else { None },
-                    ..Default::default()
-                })),
-                ..Default::default()
-            };
-            let result = client.send_message(target.clone(), msg).await
+            let mut opts = media::VideoOptions::default().with_mimetype(p.mime);
+            if let Some(caption) = p.caption {
+                opts = opts.with_caption(caption);
+            }
+            if let Some(seconds) = p.seconds {
+                opts = opts.with_duration_seconds(seconds);
+            }
+            let mut msg = media::video_message(upload, opts);
+            if kind == OutboundOpKind::ViewOnceVideo {
+                if let Some(video) = msg.video_message.as_option_mut() {
+                    video.view_once = Some(true);
+                }
+            }
+            let result = client
+                .send_message(target.clone(), msg)
+                .await
                 .map_err(|e| anyhow::anyhow!("send video: {e}"))?;
-            Ok(ExecOutcome { wa_message_id: Some(result.message_id), poll_key: None })
+            Ok(sent(result))
         }
 
         OutboundOpKind::Audio => {
             let p: MediaPayload = serde_json::from_str(&row.payload_json)?;
-            let data = row.payload_blob.clone()
+            let data = row
+                .payload_blob
+                .clone()
                 .ok_or_else(|| anyhow::anyhow!("audio op missing payload_blob"))?;
             if p.is_voice_note {
                 let _ = client.chatstate().send_recording(target).await;
@@ -466,265 +468,325 @@ pub async fn execute_job(
             } else {
                 None
             };
-            let upload = client.upload(data, MediaType::Audio, UploadOptions::default()).await
+            let upload = client
+                .upload(data, MediaType::Audio, UploadOptions::default())
+                .await
                 .map_err(|e| anyhow::anyhow!("audio upload: {e}"))?;
-            let msg = wa::Message {
-                audio_message: Some(Box::new(wa::message::AudioMessage {
-                    mimetype: Some(p.mime),
-                    ptt: Some(p.is_voice_note),
-                    seconds: p.seconds,
-                    waveform,
-                    url: Some(upload.url),
-                    direct_path: Some(upload.direct_path),
-                    media_key: Some(upload.media_key),
-                    file_enc_sha256: Some(upload.file_enc_sha256),
-                    file_sha256: Some(upload.file_sha256),
-                    file_length: Some(upload.file_length),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            };
-            let send_result = client.send_message(target.clone(), msg).await
+            let mut opts = media::AudioOptions::default()
+                .with_mimetype(p.mime)
+                .with_ptt(p.is_voice_note);
+            if let Some(seconds) = p.seconds {
+                opts = opts.with_duration_seconds(seconds);
+            }
+            if let Some(waveform) = waveform {
+                opts = opts.with_waveform(waveform);
+            }
+            let msg = media::audio_message(upload, opts);
+            let send_result = client
+                .send_message(target.clone(), msg)
+                .await
                 .map_err(|e| anyhow::anyhow!("send audio: {e}"));
             if p.is_voice_note {
                 let _ = client.chatstate().send_paused(target).await;
             }
             let result = send_result?;
-            Ok(ExecOutcome { wa_message_id: Some(result.message_id), poll_key: None })
+            Ok(sent(result))
         }
 
         OutboundOpKind::Document => {
             let p: MediaPayload = serde_json::from_str(&row.payload_json)?;
-            let data = row.payload_blob.clone()
+            let data = row
+                .payload_blob
+                .clone()
                 .ok_or_else(|| anyhow::anyhow!("document op missing payload_blob"))?;
-            let upload = client.upload(data, MediaType::Document, UploadOptions::default()).await
+            let upload = client
+                .upload(data, MediaType::Document, UploadOptions::default())
+                .await
                 .map_err(|e| anyhow::anyhow!("document upload: {e}"))?;
-            let msg = wa::Message {
-                document_message: Some(Box::new(wa::message::DocumentMessage {
-                    mimetype: Some(p.mime),
-                    file_name: p.filename,
-                    caption: p.caption,
-                    url: Some(upload.url),
-                    direct_path: Some(upload.direct_path),
-                    media_key: Some(upload.media_key),
-                    file_enc_sha256: Some(upload.file_enc_sha256),
-                    file_sha256: Some(upload.file_sha256),
-                    file_length: Some(upload.file_length),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            };
-            let result = client.send_message(target.clone(), msg).await
+            let mut opts = media::DocumentOptions::default().with_mimetype(p.mime);
+            if let Some(file_name) = p.filename {
+                opts = opts.with_file_name(file_name);
+            }
+            if let Some(caption) = p.caption {
+                opts = opts.with_caption(caption);
+            }
+            let msg = media::document_message(upload, opts);
+            let result = client
+                .send_message(target.clone(), msg)
+                .await
                 .map_err(|e| anyhow::anyhow!("send document: {e}"))?;
-            Ok(ExecOutcome { wa_message_id: Some(result.message_id), poll_key: None })
+            Ok(sent(result))
         }
 
         OutboundOpKind::Sticker => {
             let p: MediaPayload = serde_json::from_str(&row.payload_json)?;
-            let data = row.payload_blob.clone()
+            let data = row
+                .payload_blob
+                .clone()
                 .ok_or_else(|| anyhow::anyhow!("sticker op missing payload_blob"))?;
-            let upload = client.upload(data, MediaType::Sticker, UploadOptions::default()).await
+            let upload = client
+                .upload(data, MediaType::Sticker, UploadOptions::default())
+                .await
                 .map_err(|e| anyhow::anyhow!("sticker upload: {e}"))?;
             // Sticker animated flag: use seconds field as a boolean (0 = static, >0 = animated)
             let is_animated = p.seconds.unwrap_or(0) > 0;
-            let msg = wa::Message {
-                sticker_message: Some(Box::new(wa::message::StickerMessage {
-                    mimetype: Some(p.mime),
-                    is_animated: Some(is_animated),
-                    width: Some(512),
-                    height: Some(512),
-                    url: Some(upload.url),
-                    direct_path: Some(upload.direct_path),
-                    media_key: Some(upload.media_key),
-                    file_enc_sha256: Some(upload.file_enc_sha256),
-                    file_sha256: Some(upload.file_sha256),
-                    file_length: Some(upload.file_length),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            };
-            let result = client.send_message(target.clone(), msg).await
+            let mut sticker = wa::message::StickerMessage::default();
+            sticker.mimetype = Some(p.mime);
+            sticker.is_animated = Some(is_animated);
+            sticker.width = Some(512);
+            sticker.height = Some(512);
+            sticker.url = Some(upload.url);
+            sticker.direct_path = Some(upload.direct_path);
+            sticker.media_key = Some(upload.media_key.to_vec());
+            sticker.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+            sticker.file_sha256 = Some(upload.file_sha256.to_vec());
+            sticker.file_length = Some(upload.file_length);
+            sticker.media_key_timestamp = Some(upload.media_key_timestamp);
+            let mut msg = wa::Message::default();
+            msg.sticker_message = MessageField::some(sticker);
+            let result = client
+                .send_message(target.clone(), msg)
+                .await
                 .map_err(|e| anyhow::anyhow!("send sticker: {e}"))?;
-            Ok(ExecOutcome { wa_message_id: Some(result.message_id), poll_key: None })
+            Ok(sent(result))
         }
 
         OutboundOpKind::Location => {
             let p: LocationPayload = serde_json::from_str(&row.payload_json)?;
-            let msg = wa::Message {
-                location_message: Some(Box::new(wa::message::LocationMessage {
-                    degrees_latitude: Some(p.lat),
-                    degrees_longitude: Some(p.lon),
-                    name: p.name,
-                    address: p.address,
-                    url: Some(format!("https://maps.google.com/maps?q={},{}", p.lat, p.lon)),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            };
-            let result = client.send_message(target.clone(), msg).await
+            let mut loc = wa::message::LocationMessage::default();
+            loc.degrees_latitude = Some(p.lat);
+            loc.degrees_longitude = Some(p.lon);
+            loc.name = p.name;
+            loc.address = p.address;
+            loc.url = Some(format!(
+                "https://maps.google.com/maps?q={},{}",
+                p.lat, p.lon
+            ));
+            let mut msg = wa::Message::default();
+            msg.location_message = MessageField::some(loc);
+            let result = client
+                .send_message(target.clone(), msg)
+                .await
                 .map_err(|e| anyhow::anyhow!("send location: {e}"))?;
-            Ok(ExecOutcome { wa_message_id: Some(result.message_id), poll_key: None })
+            Ok(sent(result))
         }
 
         OutboundOpKind::Contact => {
             let p: ContactPayload = serde_json::from_str(&row.payload_json)?;
-            let msg = wa::Message {
-                contact_message: Some(Box::new(wa::message::ContactMessage {
-                    display_name: Some(p.display_name),
-                    vcard: Some(p.vcard),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            };
-            let result = client.send_message(target.clone(), msg).await
+            let mut contact = wa::message::ContactMessage::default();
+            contact.display_name = Some(p.display_name);
+            contact.vcard = Some(p.vcard);
+            let mut msg = wa::Message::default();
+            msg.contact_message = MessageField::some(contact);
+            let result = client
+                .send_message(target.clone(), msg)
+                .await
                 .map_err(|e| anyhow::anyhow!("send contact: {e}"))?;
-            Ok(ExecOutcome { wa_message_id: Some(result.message_id), poll_key: None })
+            Ok(sent(result))
         }
 
         OutboundOpKind::Reaction | OutboundOpKind::Unreact => {
             let p: ReactionPayload = serde_json::from_str(&row.payload_json)?;
-            let emoji = if kind == OutboundOpKind::Unreact { String::new() } else { p.emoji };
+            let emoji = if kind == OutboundOpKind::Unreact {
+                String::new()
+            } else {
+                p.emoji
+            };
             // In groups, participant is always required — even for self-authored messages.
             let is_group = target.to_string().ends_with("@g.us");
-            let participant = if is_group {
-                p.target_sender_jid
-            } else {
-                None
-            };
-            let msg = wa::Message {
-                reaction_message: Some(wa::message::ReactionMessage {
-                    key: Some(wa::MessageKey {
-                        remote_jid: Some(target.to_string()),
-                        id: Some(p.target_message_id),
-                        from_me: Some(p.target_is_from_me),
-                        participant,
-                    }),
-                    text: Some(emoji),
-                    sender_timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            let result = client.send_message(target.clone(), msg).await
+            let mut key = wa::MessageKey::default();
+            key.remote_jid = Some(target.to_string());
+            key.id = Some(p.target_message_id);
+            key.from_me = Some(p.target_is_from_me);
+            key.participant = if is_group { p.target_sender_jid } else { None };
+            let mut reaction = wa::message::ReactionMessage::default();
+            reaction.key = MessageField::some(key);
+            reaction.text = Some(emoji);
+            reaction.sender_timestamp_ms = Some(chrono::Utc::now().timestamp_millis());
+            let mut msg = wa::Message::default();
+            msg.reaction_message = MessageField::some(reaction);
+            let result = client
+                .send_message(target.clone(), msg)
+                .await
                 .map_err(|e| anyhow::anyhow!("send reaction: {e}"))?;
-            Ok(ExecOutcome { wa_message_id: Some(result.message_id), poll_key: None })
+            Ok(sent(result))
         }
 
         OutboundOpKind::Edit => {
             let p: EditPayload = serde_json::from_str(&row.payload_json)?;
             // Use extended_text_message so edits work on messages that originally had
             // mentions, link previews, or other extended features.
-            let new_content = wa::Message {
-                extended_text_message: Some(Box::new(wa::message::ExtendedTextMessage {
-                    text: Some(p.new_text),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            };
-            client.edit_message(target.clone(), p.message_id, new_content).await
+            let mut ext = wa::message::ExtendedTextMessage::default();
+            ext.text = Some(p.new_text);
+            let mut new_content = wa::Message::default();
+            new_content.extended_text_message = MessageField::some(ext);
+            client
+                .edit_message_raw(
+                    target.clone(),
+                    p.message_id,
+                    new_content,
+                    whatsapp_rust::EditOptions::default(),
+                )
+                .await
                 .map_err(|e| anyhow::anyhow!("edit: {e}"))?;
-            Ok(ExecOutcome { wa_message_id: None, poll_key: None })
+            Ok(ExecOutcome {
+                wa_message_id: None,
+                poll_key: None,
+            })
         }
 
         OutboundOpKind::Revoke => {
             let p: RevokePayload = serde_json::from_str(&row.payload_json)?;
-            client.revoke_message(target.clone(), p.message_id, whatsapp_rust::RevokeType::Sender).await
+            client
+                .revoke_message_raw(
+                    target.clone(),
+                    p.message_id,
+                    whatsapp_rust::RevokeType::Sender,
+                )
+                .await
                 .map_err(|e| anyhow::anyhow!("revoke: {e}"))?;
-            Ok(ExecOutcome { wa_message_id: None, poll_key: None })
+            Ok(ExecOutcome {
+                wa_message_id: None,
+                poll_key: None,
+            })
         }
 
         OutboundOpKind::Poll => {
             let p: PollPayload = serde_json::from_str(&row.payload_json)?;
             let enc_key = crate::polls::generate_poll_key();
-            let poll_options: Vec<wa::message::poll_creation_message::Option> = p
+            let mut poll = wa::message::PollCreationMessage::default();
+            poll.enc_key = Some(enc_key.to_vec());
+            poll.name = Some(p.question);
+            poll.options = p
                 .options
                 .iter()
-                .map(|name| wa::message::poll_creation_message::Option {
-                    option_name: Some(name.clone()),
-                    option_hash: None,
+                .map(|name| {
+                    let mut opt = wa::message::poll_creation_message::Option::default();
+                    opt.option_name = Some(name.clone());
+                    opt
                 })
                 .collect();
-            let msg = wa::Message {
-                poll_creation_message: Some(Box::new(wa::message::PollCreationMessage {
-                    enc_key: Some(enc_key.to_vec()),
-                    name: Some(p.question),
-                    options: poll_options,
-                    selectable_options_count: Some(p.selectable_count),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            };
-            let result = client.send_message(target.clone(), msg).await
+            poll.selectable_options_count = Some(p.selectable_count);
+            let mut msg = wa::Message::default();
+            msg.poll_creation_message = MessageField::some(poll);
+            let result = client
+                .send_message(target.clone(), msg)
+                .await
                 .map_err(|e| anyhow::anyhow!("send poll: {e}"))?;
             Ok(ExecOutcome {
-                wa_message_id: Some(result.message_id),
-                poll_key: Some(PollKeyInfo { enc_key: enc_key.to_vec(), options: p.options }),
+                wa_message_id: Some(result.message_id.into_string()),
+                poll_key: Some(PollKeyInfo {
+                    enc_key: enc_key.to_vec(),
+                    options: p.options,
+                }),
             })
         }
 
         OutboundOpKind::Forward => {
-            let proto_bytes = row.payload_blob.clone()
+            let proto_bytes = row
+                .payload_blob
+                .clone()
                 .ok_or_else(|| anyhow::anyhow!("forward op missing payload_blob (protobuf)"))?;
-            let original: wa::Message = prost::Message::decode(proto_bytes.as_slice())
+            let original = wa::Message::decode_from_slice(&proto_bytes)
                 .map_err(|e| anyhow::anyhow!("forward: decode protobuf: {e}"))?;
-            let forwarded = crate::bridge::add_forward_context(original);
-            let result = client.send_message(target.clone(), forwarded).await
+            // Marks it forwarded, bumps the forwarding score, drops the quote chain
+            // and the source message secret; media is relayed from the same CDN blob.
+            let result = client
+                .forward_message(target.clone(), &original)
+                .await
                 .map_err(|e| anyhow::anyhow!("forward: {e}"))?;
-            Ok(ExecOutcome { wa_message_id: Some(result.message_id), poll_key: None })
+            Ok(sent(result))
         }
 
         OutboundOpKind::StatusText => {
             let p: StatusTextPayload = serde_json::from_str(&row.payload_json)?;
             let recipients = parse_recipient_jids(&p.recipients)?;
-            let opts = whatsapp_rust::StatusSendOptions {
-                privacy: parse_status_privacy(p.privacy),
-            };
-            let result = client.status().send_text(&p.text, p.background_argb, p.font, &recipients, opts).await
+            let opts = status_options(p.privacy);
+            let font =
+                <wa::message::extended_text_message::FontType as Enumeration>::from_i32(p.font)
+                    .unwrap_or(wa::message::extended_text_message::FontType::System);
+            let result = client
+                .status()
+                .send_text(&p.text, p.background_argb, font, &recipients, opts)
+                .await
                 .map_err(|e| anyhow::anyhow!("send status text: {e}"))?;
-            Ok(ExecOutcome { wa_message_id: Some(result.message_id), poll_key: None })
+            Ok(sent(result))
         }
 
         OutboundOpKind::StatusImage => {
             let p: StatusMediaPayload = serde_json::from_str(&row.payload_json)?;
-            let data = row.payload_blob.clone()
+            let data = row
+                .payload_blob
+                .clone()
                 .ok_or_else(|| anyhow::anyhow!("status image op missing payload_blob"))?;
             let recipients = parse_recipient_jids(&p.recipients)?;
-            let opts = whatsapp_rust::StatusSendOptions {
-                privacy: parse_status_privacy(p.privacy),
-            };
-            let upload = client.upload(data, MediaType::Image, UploadOptions::default()).await
+            let opts = status_options(p.privacy);
+            let upload = client
+                .upload(data, MediaType::Image, UploadOptions::default())
+                .await
                 .map_err(|e| anyhow::anyhow!("status image upload: {e}"))?;
-            let result = client.status().send_image(&upload, vec![], p.caption.as_deref(), &recipients, opts).await
+            let result = client
+                .status()
+                .send_image(upload, vec![], p.caption.as_deref(), &recipients, opts)
+                .await
                 .map_err(|e| anyhow::anyhow!("send status image: {e}"))?;
-            Ok(ExecOutcome { wa_message_id: Some(result.message_id), poll_key: None })
+            Ok(sent(result))
         }
 
         OutboundOpKind::StatusVideo => {
             let p: StatusMediaPayload = serde_json::from_str(&row.payload_json)?;
-            let data = row.payload_blob.clone()
+            let data = row
+                .payload_blob
+                .clone()
                 .ok_or_else(|| anyhow::anyhow!("status video op missing payload_blob"))?;
             let recipients = parse_recipient_jids(&p.recipients)?;
-            let opts = whatsapp_rust::StatusSendOptions {
-                privacy: parse_status_privacy(p.privacy),
-            };
-            let upload = client.upload(data, MediaType::Video, UploadOptions::default()).await
+            let opts = status_options(p.privacy);
+            let upload = client
+                .upload(data, MediaType::Video, UploadOptions::default())
+                .await
                 .map_err(|e| anyhow::anyhow!("status video upload: {e}"))?;
-            let result = client.status().send_video(&upload, vec![], p.seconds, p.caption.as_deref(), &recipients, opts).await
+            let result = client
+                .status()
+                .send_video(
+                    upload,
+                    vec![],
+                    p.seconds,
+                    p.caption.as_deref(),
+                    &recipients,
+                    opts,
+                )
+                .await
                 .map_err(|e| anyhow::anyhow!("send status video: {e}"))?;
-            Ok(ExecOutcome { wa_message_id: Some(result.message_id), poll_key: None })
+            Ok(sent(result))
         }
 
         OutboundOpKind::StatusRevoke => {
             let p: StatusRevokePayload = serde_json::from_str(&row.payload_json)?;
             let recipients = parse_recipient_jids(&p.recipients)?;
-            let opts = whatsapp_rust::StatusSendOptions {
-                privacy: parse_status_privacy(p.privacy),
-            };
-            let result = client.status().revoke(p.message_id, &recipients, opts).await
+            let opts = status_options(p.privacy);
+            let message_id = whatsapp_rust::MessageId::try_from(p.message_id)
                 .map_err(|e| anyhow::anyhow!("revoke status: {e}"))?;
-            Ok(ExecOutcome { wa_message_id: Some(result.message_id), poll_key: None })
+            let result = client
+                .status()
+                .revoke(message_id, &recipients, opts)
+                .await
+                .map_err(|e| anyhow::anyhow!("revoke status: {e}"))?;
+            Ok(sent(result))
         }
     }
+}
+
+/// Outcome of a send that produced a WhatsApp message ID.
+fn sent(result: whatsapp_rust::SendResult) -> ExecOutcome {
+    ExecOutcome {
+        wa_message_id: Some(result.message_id.into_string()),
+        poll_key: None,
+    }
+}
+
+/// Status send options with the privacy setting from the payload.
+fn status_options(privacy: Option<String>) -> whatsapp_rust::StatusSendOptions {
+    whatsapp_rust::StatusSendOptions::default().with_privacy(parse_status_privacy(privacy))
 }
 
 #[cfg(test)]
@@ -746,7 +808,11 @@ mod tests {
 
     #[test]
     fn test_text_payload_serde() {
-        let p = TextPayload { text: "hello".to_string(), mentions: vec![], link_preview: None };
+        let p = TextPayload {
+            text: "hello".to_string(),
+            mentions: vec![],
+            link_preview: None,
+        };
         let json = serde_json::to_string(&p).unwrap();
         assert!(!json.contains("mentions")); // empty vec skipped
         let p2: TextPayload = serde_json::from_str(&json).unwrap();
@@ -838,9 +904,21 @@ mod tests {
     #[test]
     fn test_parse_status_privacy() {
         assert_eq!(parse_status_privacy(None).as_str(), "contacts");
-        assert_eq!(parse_status_privacy(Some("contacts".to_string())).as_str(), "contacts");
-        assert_eq!(parse_status_privacy(Some("allowlist".to_string())).as_str(), "allowlist");
-        assert_eq!(parse_status_privacy(Some("denylist".to_string())).as_str(), "denylist");
-        assert_eq!(parse_status_privacy(Some("bogus".to_string())).as_str(), "contacts");
+        assert_eq!(
+            parse_status_privacy(Some("contacts".to_string())).as_str(),
+            "contacts"
+        );
+        assert_eq!(
+            parse_status_privacy(Some("allowlist".to_string())).as_str(),
+            "allowlist"
+        );
+        assert_eq!(
+            parse_status_privacy(Some("denylist".to_string())).as_str(),
+            "denylist"
+        );
+        assert_eq!(
+            parse_status_privacy(Some("bogus".to_string())).as_str(),
+            "contacts"
+        );
     }
 }

@@ -11,7 +11,7 @@ src/
   bridge_events.rs   Broadcast event bus: BridgeEvent, OutboundStatusEvent, DeliveryStatus
   api.rs             REST API (54 endpoints), SSE streaming, CLI HTTP client
   mcp.rs             MCP server (30 tools, JSON-RPC over stdio)
-  storage.rs         rusqlite Signal Protocol store + typed job queue + inbound history
+  storage.rs         rusqlite: typed job queue, inbound history, labels (Signal state: upstream SqliteStore)
   dedup.rs           Generation-tracked DashMap dedup (concurrent-safe, bounded)
   read_receipts.rs   Batched receipt scheduler with flush-before-reply
   polls.rs           Poll crypto (HKDF-SHA256 + AES-256-GCM)
@@ -77,6 +77,6 @@ src/
 
 ## Dependencies
 
-The bridge depends on `whatsapp-rust` (wa-rs) by jlucaso1, git-pinned to a specific commit. wa-rs handles: WebSocket transport, Noise Protocol handshake, Signal Protocol encryption/decryption, protobuf encoding, keepalive pings, media upload/download.
+The bridge depends on upstream `whatsapp-rust` (wa-rs, [oxidezap/whatsapp-rust](https://github.com/oxidezap/whatsapp-rust)), git-pinned to a specific commit in `Cargo.toml`. wa-rs handles: WebSocket transport, Noise Protocol handshake, Signal Protocol encryption/decryption, protobuf encoding, keepalive pings, media upload/download. The Signal Protocol and device state is kept by its own SQLite backend (`SqliteStore`) in `whatsapp.signal.db`, next to `whatsapp.db`, which holds only whatsrust's tables (outbound queue, inbound history, poll keys, labels).
 
 The bridge layer handles: reconnection, state management, dedup, queueing, pacing, receipts, metrics, QR rendering, and the consumer API.

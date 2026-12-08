@@ -86,7 +86,7 @@ src/
   bridge_events.rs   Broadcast event bus (tokio::sync::broadcast)
   api.rs             REST API (54 endpoints) + SSE + CLI HTTP client
   mcp.rs             MCP server (30 tools, JSON-RPC over stdio)
-  storage.rs         rusqlite Signal Protocol store + schema migrations
+  storage.rs         rusqlite queue/history/labels + schema migrations
   polls.rs           Poll crypto (HKDF-SHA256 + AES-256-GCM)
   dedup.rs           Generation-tracked DashMap (concurrent-safe)
   read_receipts.rs   Batched receipt scheduler
@@ -96,7 +96,7 @@ src/
   lib.rs             Library crate exports
 ```
 
-~12,000 lines across 15 files. Built on [`whatsapp-rust`](https://github.com/jlucaso1/whatsapp-rust) (v0.5.0, MIT) for the protocol layer.
+~12,000 lines across 15 files. Built on [`whatsapp-rust`](https://github.com/oxidezap/whatsapp-rust) (v0.8.0, MIT) for the protocol layer.
 
 ### Four ways to run it
 
