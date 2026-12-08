@@ -16,7 +16,7 @@ const state = {
   compose: { jid: null, text: "", dirty: false },
   collapsed: new Set(JSON.parse(localStorage.getItem("collapsed") || "[]")),
   // Audio messages sent to the daemon for transcription, so the button stays busy across re-renders.
-  transcribing: new Set(),
+  transcribing: new Map(), // message id -> transcript shown when it was requested
 };
 
 // ---- helpers ---------------------------------------------------------------------------
@@ -269,30 +269,34 @@ function messageEl(m) {
     ),
     h("div", { class: "msg-text" }, text || `[${m.kind}]`),
     m.transcript && !m.revoked ? h("div", { class: "msg-transcript", title: "Transcript" }, m.transcript) : null,
-    m.kind === "audio" && !m.transcript && !m.revoked ? transcribeButton(m.id) : null,
+    m.kind === "audio" && !m.revoked ? transcribeButton(m.id, m.transcript) : null,
     m.edited && !m.revoked ? h("div", { class: "muted small" }, "edited") : null,
   );
 }
 
-function transcribeButton(id) {
-  const busy = state.transcribing.has(id);
+function transcribeButton(id, current) {
+  const again = !!current;
+  const busy = state.transcribing.has(id) && state.transcribing.get(id) === (current || null);
+  const label = again ? "Re-transcribe" : "Transcribe";
   return h(
     "button",
-    { class: "btn small msg-action", disabled: busy, onclick: (e) => transcribe(id, e.target) },
-    busy ? "Transcribing…" : "Transcribe",
+    { class: "btn small msg-action" + (again ? " quiet" : ""), disabled: busy, onclick: (e) => transcribe(id, e.target, label, current) },
+    busy ? "Transcribing…" : label,
   );
 }
 
-async function transcribe(id, btn) {
-  state.transcribing.add(id);
+async function transcribe(id, btn, label, current) {
+  state.transcribing.set(id, current || null);
   btn.disabled = true;
   btn.textContent = "Transcribing…";
+  // Busy until the transcript changes; give up after a minute (e.g. the same text came back).
+  setTimeout(() => state.transcribing.delete(id), 60000);
   try {
     await api("/api/message/transcribe", { id });
   } catch (e) {
     state.transcribing.delete(id);
     btn.disabled = false;
-    btn.textContent = "Transcribe";
+    btn.textContent = label;
     alert(`Transcription failed: ${e.message}`);
   }
 }
