@@ -5,6 +5,7 @@
 .DESCRIPTION
     The web UI (HTML/JS/CSS) is embedded in the binary, so the pilot must be rebuilt to pick
     up UI changes; this script always builds first (unless -NoBuild).
+    To run the daemon and the pilot together, use run.ps1.
 
 .EXAMPLE
     .\scripts\run-pilot.ps1             # build and run with pilot.toml
@@ -19,35 +20,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $PSScriptRoot
-Set-Location $root
+. "$PSScriptRoot\common.ps1"
+Set-Location $RepoRoot
 
-$envFile = Join-Path $root '.env'
-if (Test-Path $envFile) {
-    foreach ($line in Get-Content $envFile) {
-        $t = $line.Trim()
-        if (-not $t -or $t.StartsWith('#') -or -not $t.Contains('=')) { continue }
-        $name, $value = $t.Split('=', 2)
-        $name = $name.Trim() -replace '^export\s+', ''
-        $value = $value.Trim().Trim('"').Trim("'")
-        if (-not [Environment]::GetEnvironmentVariable($name)) {
-            [Environment]::SetEnvironmentVariable($name, $value)
-        }
-    }
-}
-if (-not $env:RUST_LOG) { $env:RUST_LOG = 'info' }
-
-$running = Get-Process whatsrust-pilot -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$root\target\*" }
-if ($running) {
-    if (-not $Restart) {
-        Write-Host "whatsrust-pilot is already running (PID $($running.Id -join ', '))." -ForegroundColor Yellow
-        Write-Host "Stop it (Ctrl+C in its window) or run again with -Restart." -ForegroundColor Yellow
-        exit 1
-    }
-    Write-Host "Stopping running pilot (PID $($running.Id -join ', '))..." -ForegroundColor Yellow
-    $running | Stop-Process -Force
-    $running | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue
-}
+Import-DotEnv
+Set-RunDefaults
+Stop-RepoProcess 'whatsrust-pilot' $Restart
 
 if (-not $NoBuild) {
     & cargo build -p whatsrust-pilot
@@ -55,5 +33,5 @@ if (-not $NoBuild) {
 }
 
 $cmd = if ($PilotArgs) { $PilotArgs } else { @('run') }
-& (Join-Path $root 'target\debug\whatsrust-pilot.exe') --config $Config @cmd
+& (Join-Path $RepoRoot 'target\debug\whatsrust-pilot.exe') --config $Config @cmd
 exit $LASTEXITCODE

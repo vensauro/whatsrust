@@ -4,10 +4,11 @@
 
 .DESCRIPTION
     - Loads KEY=VALUE lines from `.env` in the repo root (variables already set in the shell win).
-    - Sets a default RUST_LOG when none is set.
+    - Sets a default RUST_LOG, and WHATSRUST_LOG_DIR=logs (log files) when none is set.
     - Builds the daemon (cargo build), then runs it. Extra arguments go to whatsrust.exe.
     - With WHISPER_MODEL_PATH set (a ggml model), builds with local Whisper (`local-whisper`
       feature; `-Cuda` for an NVIDIA GPU).
+    To run the daemon and the pilot together, use run.ps1.
 
 .EXAMPLE
     .\scripts\run-daemon.ps1            # build (debug) and run
@@ -25,70 +26,19 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $PSScriptRoot
-Set-Location $root
+. "$PSScriptRoot\common.ps1"
+Set-Location $RepoRoot
 
-# --- .env ------------------------------------------------------------------------------
-$envFile = Join-Path $root '.env'
-if (Test-Path $envFile) {
-    foreach ($line in Get-Content $envFile) {
-        $t = $line.Trim()
-        if (-not $t -or $t.StartsWith('#') -or -not $t.Contains('=')) { continue }
-        $name, $value = $t.Split('=', 2)
-        $name = $name.Trim() -replace '^export\s+', ''
-        $value = $value.Trim().Trim('"').Trim("'")
-        if (-not [Environment]::GetEnvironmentVariable($name)) {
-            [Environment]::SetEnvironmentVariable($name, $value)
-        }
-    }
-    Write-Host "Loaded .env" -ForegroundColor DarkGray
-}
+Import-DotEnv
+Set-RunDefaults
+Stop-RepoProcess 'whatsrust' $Restart
 
-if (-not $env:RUST_LOG) {
-    $env:RUST_LOG = 'info,whatsapp_rust::pdo=debug,whatsapp_rust::history_sync=debug,whatsapp_rust::message=debug'
-}
-
-# --- a daemon already running locks the .exe and the database --------------------------
-$profileDir = if ($Release) { 'release' } else { 'debug' }
-$exe = Join-Path $root "target\$profileDir\whatsrust.exe"
-$running = Get-Process whatsrust -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$root\target\*" }
-if ($running) {
-    if (-not $Restart) {
-        Write-Host "whatsrust is already running (PID $($running.Id -join ', '))." -ForegroundColor Yellow
-        Write-Host "Stop it (Ctrl+C in its window) or run again with -Restart." -ForegroundColor Yellow
-        exit 1
-    }
-    Write-Host "Stopping running daemon (PID $($running.Id -join ', '))..." -ForegroundColor Yellow
-    $running | Stop-Process -Force
-    $running | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue
-}
-
-# --- build ------------------------------------------------------------------------------
 if (-not $NoBuild) {
-    $cargoArgs = @('build', '-p', 'whatsrust', '--bin', 'whatsrust')
-    if ($Release) { $cargoArgs += '--release' }
-    if ($Cuda) { $cargoArgs += @('--features', 'local-whisper-cuda') }
-    elseif ($env:WHISPER_MODEL_PATH) { $cargoArgs += @('--features', 'local-whisper') }
-    & cargo @cargoArgs
+    & cargo @(Get-DaemonBuildArgs $Release $Cuda)
     if ($LASTEXITCODE -ne 0) { Write-Host 'Build failed.' -ForegroundColor Red; exit $LASTEXITCODE }
 }
 
-# --- transcription status ---------------------------------------------------------------
-$whisperKey = if ($env:WHISPER_API_KEY) { $env:WHISPER_API_KEY } else { $env:OPENAI_API_KEY }
-if ($env:WHISPER_AUTO -in @('0', 'false', 'off', 'no')) {
-    Write-Host 'Audio transcription: off (WHISPER_AUTO)' -ForegroundColor DarkGray
-} elseif ($env:WHISPER_MODEL_PATH) {
-    if (-not (Test-Path $env:WHISPER_MODEL_PATH)) {
-        Write-Host "Audio transcription: model not found at $env:WHISPER_MODEL_PATH" -ForegroundColor Red
-    } else {
-        Write-Host "Audio transcription: on (local Whisper, $(Split-Path -Leaf $env:WHISPER_MODEL_PATH))" -ForegroundColor DarkGray
-    }
-} elseif ($whisperKey -or $env:WHISPER_CMD) {
-    $url = if ($env:WHISPER_API_URL) { $env:WHISPER_API_URL } else { 'OpenAI Whisper' }
-    Write-Host "Audio transcription: on ($url)" -ForegroundColor DarkGray
-} else {
-    Write-Host 'Audio transcription: not configured (set WHISPER_API_URL / WHISPER_API_KEY in .env)' -ForegroundColor DarkGray
-}
-
-& $exe @DaemonArgs
+Write-TranscriptionStatus
+$profileDir = if ($Release) { 'release' } else { 'debug' }
+& (Join-Path $RepoRoot "target\$profileDir\whatsrust.exe") @DaemonArgs
 exit $LASTEXITCODE

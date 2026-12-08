@@ -80,12 +80,7 @@ async fn async_main() -> Result<()> {
     }
 
     // Daemon mode
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "whatsrust=info,whatsapp_rust=info".parse().unwrap()),
-        )
-        .init();
+    let _log_guards = init_daemon_logging();
 
     info!("whatsrust v{}", env!("CARGO_PKG_VERSION"));
 
@@ -154,8 +149,11 @@ async fn async_main() -> Result<()> {
         });
     }
 
-    // Print inbound messages
+    // Print inbound messages. This loop must keep draining `inbound_rx`: when it stops, the
+    // channel fills and the bridge stops processing messages. Printing goes through a
+    // separate thread that may block or drop lines, never this loop.
     let bridge_for_rx = bridge.clone();
+    let printer = console_printer();
     tokio::spawn(async move {
         while let Some(msg) = inbound_rx.recv().await {
             let reply_tag = msg
@@ -182,8 +180,9 @@ async fn async_main() -> Result<()> {
                 if parts.is_empty() { String::new() } else { format!(" [{}]", parts.join(",")) }
             };
             let name_tag = if msg.push_name.is_empty() { String::new() } else { format!(" ~{}", msg.push_name) };
-            println!(
-                "\n<< [{}] {}{} ({}){}{}: {}",
+            let prompt = if bridge_for_rx.is_connected() { "> " } else { "" };
+            let line = format!(
+                "\n<< [{}] {}{} ({}){}{}: {}\n{prompt}",
                 msg.jid,
                 msg.sender,
                 name_tag,
@@ -192,9 +191,7 @@ async fn async_main() -> Result<()> {
                 flags_tag,
                 msg.content.display_text()
             );
-            if bridge_for_rx.is_connected() {
-                print!("> ");
-            }
+            let _ = printer.try_send(line);
         }
     });
 
@@ -990,6 +987,56 @@ async fn async_main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Daemon logging that never blocks the bridge.
+///
+/// Logs go to the console through a background writer thread: if the console stops taking
+/// output (a Windows console with a mouse selection pending in QuickEdit mode freezes every
+/// write), lines are dropped instead of stalling the tasks that log. With `WHATSRUST_LOG_DIR`
+/// set, logs also go to a daily file `whatsrust.log.<date>` in that folder.
+fn init_daemon_logging() -> Vec<tracing_appender::non_blocking::WorkerGuard> {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::Layer;
+
+    let filter = || {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "whatsrust=info,whatsapp_rust=info".parse().unwrap())
+    };
+    let mut guards = Vec::new();
+    let (console, guard) = tracing_appender::non_blocking(std::io::stdout());
+    guards.push(guard);
+    let console_layer = tracing_subscriber::fmt::layer().with_writer(console).with_filter(filter());
+
+    let file_layer = std::env::var("WHATSRUST_LOG_DIR").ok().filter(|d| !d.trim().is_empty()).map(|dir| {
+        let appender = tracing_appender::rolling::daily(dir, "whatsrust.log");
+        let (file, guard) = tracing_appender::non_blocking(appender);
+        guards.push(guard);
+        tracing_subscriber::fmt::layer().with_writer(file).with_ansi(false).with_filter(filter())
+    });
+
+    tracing_subscriber::registry().with(console_layer).with(file_layer).init();
+    guards
+}
+
+/// Print lines on a dedicated thread. A console that stops taking output (see
+/// [`init_daemon_logging`]) blocks only that thread; when its small buffer is full, further
+/// lines are dropped and the caller never waits.
+fn console_printer() -> std::sync::mpsc::SyncSender<String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(512);
+    std::thread::Builder::new()
+        .name("console-printer".into())
+        .spawn(move || {
+            use std::io::Write;
+            for line in rx {
+                let mut out = std::io::stdout().lock();
+                let _ = out.write_all(line.as_bytes());
+                let _ = out.flush();
+            }
+        })
+        .expect("failed to spawn console printer thread");
+    tx
 }
 
 // ---------------------------------------------------------------------------
