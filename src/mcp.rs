@@ -67,7 +67,12 @@ struct JsonRpcResponse {
 }
 
 fn json_rpc_ok(id: Value, result: Value) -> JsonRpcResponse {
-    JsonRpcResponse { jsonrpc: "2.0".to_string(), id, result: Some(result), error: None }
+    JsonRpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id,
+        result: Some(result),
+        error: None,
+    }
 }
 
 fn json_rpc_error(id: Value, code: i32, msg: &str) -> JsonRpcResponse {
@@ -81,14 +86,17 @@ fn json_rpc_error(id: Value, code: i32, msg: &str) -> JsonRpcResponse {
 
 fn handle_rpc(req: &JsonRpcRequest, port: u16) -> JsonRpcResponse {
     match req.method.as_str() {
-        "initialize" => json_rpc_ok(req.id.clone(), json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": { "tools": {} },
-            "serverInfo": {
-                "name": "whatsrust",
-                "version": env!("CARGO_PKG_VERSION")
-            }
-        })),
+        "initialize" => json_rpc_ok(
+            req.id.clone(),
+            json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "whatsrust",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }),
+        ),
         "notifications/initialized" => json_rpc_ok(req.id.clone(), json!({})),
         "tools/list" => json_rpc_ok(req.id.clone(), json!({ "tools": tool_definitions() })),
         "tools/call" => {
@@ -98,7 +106,11 @@ fn handle_rpc(req: &JsonRpcRequest, port: u16) -> JsonRpcResponse {
             let result = call_tool(name, &args, port);
             json_rpc_ok(req.id.clone(), result)
         }
-        _ => json_rpc_error(req.id.clone(), -32601, &format!("method not found: {}", req.method)),
+        _ => json_rpc_error(
+            req.id.clone(),
+            -32601,
+            &format!("method not found: {}", req.method),
+        ),
     }
 }
 
@@ -286,7 +298,9 @@ fn call_tool(name: &str, args: &Value, port: u16) -> Value {
             let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(20);
             let before = args.get("before").and_then(|v| v.as_i64());
             let mut url = format!("/api/history?jid={jid}&limit={limit}");
-            if let Some(b) = before { url.push_str(&format!("&before={b}")); }
+            if let Some(b) = before {
+                url.push_str(&format!("&before={b}"));
+            }
             http_get(port, &url)
         }
         "whatsrust_search" => {
@@ -294,7 +308,9 @@ fn call_tool(name: &str, args: &Value, port: u16) -> Value {
             let jid = args.get("jid").and_then(|v| v.as_str());
             let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(20);
             let mut url = format!("/api/search?q={q}&limit={limit}");
-            if let Some(j) = jid { url.push_str(&format!("&jid={j}")); }
+            if let Some(j) = jid {
+                url.push_str(&format!("&jid={j}"));
+            }
             http_get(port, &url)
         }
         "whatsrust_send" => http_post(port, "/api/send?sync=true", args),
@@ -349,18 +365,24 @@ fn http_get(port: u16, path: &str) -> Result<String, String> {
     let host = mcp_connect_host();
     let mut stream = TcpStream::connect((&*host, port))
         .map_err(|e| format!("cannot connect to daemon on {host}:{port}: {e}"))?;
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .ok();
 
-    let auth = std::env::var("WHATSRUST_API_TOKEN").ok()
+    let auth = std::env::var("WHATSRUST_API_TOKEN")
+        .ok()
         .map(|t| format!("Authorization: Bearer {t}\r\n"))
         .unwrap_or_default();
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n{auth}Connection: close\r\n\r\n");
+    let req =
+        format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n{auth}Connection: close\r\n\r\n");
     std::io::Write::write_all(&mut stream, req.as_bytes())
         .map_err(|e| format!("write failed: {e}"))?;
     stream.shutdown(std::net::Shutdown::Write).ok();
 
     let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).map_err(|e| format!("read failed: {e}"))?;
+    stream
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read failed: {e}"))?;
     extract_http_body(&buf)
 }
 
@@ -372,10 +394,13 @@ fn http_post(port: u16, path: &str, body: &Value) -> Result<String, String> {
     let host = mcp_connect_host();
     let mut stream = TcpStream::connect((&*host, port))
         .map_err(|e| format!("cannot connect to daemon on {host}:{port}: {e}"))?;
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .ok();
 
     let body_str = serde_json::to_string(body).unwrap();
-    let auth = std::env::var("WHATSRUST_API_TOKEN").ok()
+    let auth = std::env::var("WHATSRUST_API_TOKEN")
+        .ok()
         .map(|t| format!("Authorization: Bearer {t}\r\n"))
         .unwrap_or_default();
     let req = format!(
@@ -387,12 +412,15 @@ fn http_post(port: u16, path: &str, body: &Value) -> Result<String, String> {
     stream.shutdown(std::net::Shutdown::Write).ok();
 
     let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).map_err(|e| format!("read failed: {e}"))?;
+    stream
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read failed: {e}"))?;
     extract_http_body(&buf)
 }
 
 fn extract_http_body(raw: &[u8]) -> Result<String, String> {
-    let header_end = raw.windows(4)
+    let header_end = raw
+        .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or("invalid HTTP response")?;
     let header_str = String::from_utf8_lossy(&raw[..header_end]);
@@ -429,12 +457,22 @@ mod tests {
     #[test]
     fn test_mcp_tool_definitions_include_download_and_transcribe() {
         let tools = tool_definitions();
-        let names: Vec<&str> = tools.iter()
+        let names: Vec<&str> = tools
+            .iter()
             .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
             .collect();
 
-        assert!(names.contains(&"whatsrust_download_file"), "missing whatsrust_download_file tool");
-        assert!(names.contains(&"whatsrust_transcribe"), "missing whatsrust_transcribe tool");
-        assert!(names.contains(&"whatsrust_transcribe_status"), "missing whatsrust_transcribe_status tool");
+        assert!(
+            names.contains(&"whatsrust_download_file"),
+            "missing whatsrust_download_file tool"
+        );
+        assert!(
+            names.contains(&"whatsrust_transcribe"),
+            "missing whatsrust_transcribe tool"
+        );
+        assert!(
+            names.contains(&"whatsrust_transcribe_status"),
+            "missing whatsrust_transcribe_status tool"
+        );
     }
 }

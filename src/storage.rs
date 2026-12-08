@@ -129,7 +129,6 @@ CREATE INDEX IF NOT EXISTS idx_inbound_msg_id ON inbound_messages(message_id);
 CREATE INDEX IF NOT EXISTS idx_chat_labels_jid ON chat_labels(chat_jid);
 ";
 
-
 const CURRENT_SCHEMA_VERSION: i64 = 12;
 
 #[cfg(unix)]
@@ -287,8 +286,15 @@ impl Store {
     pub async fn clear_device(&self) -> Result<()> {
         let store = self.open_signal().await?;
         let database = store.database();
-        if database.device_exists(store.device_id()).await.map_err(db_err)? {
-            database.reset_device(store.device_id()).await.map_err(db_err)?;
+        if database
+            .device_exists(store.device_id())
+            .await
+            .map_err(db_err)?
+        {
+            database
+                .reset_device(store.device_id())
+                .await
+                .map_err(db_err)?;
         }
         Ok(())
     }
@@ -316,7 +322,11 @@ impl Store {
     /// Mark an outbound message as successfully sent.
     /// Atomically mark a job as sent AND record its WA message ID in one write.
     /// Prevents the race where a receipt arrives between separate sent/wa_id updates.
-    pub async fn mark_outbound_sent_with_id(&self, id: i64, wa_message_id: Option<&str>) -> Result<()> {
+    pub async fn mark_outbound_sent_with_id(
+        &self,
+        id: i64,
+        wa_message_id: Option<&str>,
+    ) -> Result<()> {
         let ts = now_secs();
         let wa = wa_message_id.map(|s| s.to_owned());
         self.run(move |c| {
@@ -501,7 +511,6 @@ impl Store {
         .await
     }
 
-
     /// Update delivery status for a job identified by its WhatsApp message ID.
     pub async fn update_delivery_status(&self, wa_message_id: &str, status: &str) -> Result<()> {
         let wa = wa_message_id.to_owned();
@@ -561,7 +570,14 @@ impl Store {
         before_ts: Option<i64>,
     ) -> Result<Vec<InboundRow>> {
         let cj = chat_jid.map(|s| s.to_owned());
-        let q = query.map(|s| format!("%{}%", s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
+        let q = query.map(|s| {
+            format!(
+                "%{}%",
+                s.replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_")
+            )
+        });
         let before = before_ts.unwrap_or(i64::MAX);
         self.run(move |c| {
             let mut sql = String::from(
@@ -668,7 +684,11 @@ impl Store {
     // -----------------------------------------------------------------------
 
     /// Prune old data from the database. Returns counts of deleted rows.
-    pub async fn prune_old_data(&self, sent_retention_secs: i64, inbound_retention_secs: i64) -> Result<PruneStats> {
+    pub async fn prune_old_data(
+        &self,
+        sent_retention_secs: i64,
+        inbound_retention_secs: i64,
+    ) -> Result<PruneStats> {
         let sent_cutoff = now_secs() - sent_retention_secs;
         let inbound_cutoff = now_secs() - inbound_retention_secs;
         self.run(move |c| {
@@ -740,9 +760,13 @@ impl Store {
     /// Hot backup of the upstream Signal/device store file (SQLite backup API on
     /// a separate read-only connection; safe while the client writes to it).
     pub fn snapshot_signal_db(&self, dest_path: &Path) -> Result<()> {
-        let src = Connection::open_with_flags(&self.signal_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        let src = Connection::open_with_flags(
+            &self.signal_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(db_err)?;
+        src.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(db_err)?;
-        src.busy_timeout(std::time::Duration::from_secs(5)).map_err(db_err)?;
         let mut dest = Connection::open(dest_path).map_err(db_err)?;
         let backup = rusqlite::backup::Backup::new(&src, &mut dest).map_err(db_err)?;
         backup
@@ -766,9 +790,8 @@ impl Store {
         let chat_jid = chat_jid.to_string();
         let poll_id = poll_id.to_string();
         let enc_key = enc_key.to_vec();
-        let options_json = serde_json::to_string(options).map_err(|e| {
-            StoreError::Serialization(format!("poll options: {e}"))
-        })?;
+        let options_json = serde_json::to_string(options)
+            .map_err(|e| StoreError::Serialization(format!("poll options: {e}")))?;
         self.run(move |c| {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -859,15 +882,23 @@ impl Store {
         self.run(move |c| {
             c.execute("DELETE FROM chat_labels WHERE label_id = ?1", params![lid])
                 .map_err(db_err)?;
-            c.execute("DELETE FROM whatsapp_labels WHERE label_id = ?1", params![lid])
-                .map_err(db_err)?;
+            c.execute(
+                "DELETE FROM whatsapp_labels WHERE label_id = ?1",
+                params![lid],
+            )
+            .map_err(db_err)?;
             Ok(())
         })
         .await
     }
 
     /// Associate or disassociate a label with a chat JID.
-    pub async fn set_chat_label(&self, chat_jid: &str, label_id: &str, labeled: bool) -> Result<()> {
+    pub async fn set_chat_label(
+        &self,
+        chat_jid: &str,
+        label_id: &str,
+        labeled: bool,
+    ) -> Result<()> {
         let jid = chat_jid.to_owned();
         let lid = label_id.to_owned();
         let ts = now_secs();
@@ -924,7 +955,8 @@ impl Store {
                     })
                 })
                 .map_err(db_err)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db_err)
         })
         .await
     }
@@ -951,7 +983,8 @@ fn get_chat_labels_sync(conn: &Connection, chat_jid: &str) -> Result<Vec<LabelRo
             })
         })
         .map_err(db_err)?;
-    rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(db_err)
 }
 
 fn run_schema_migrations(conn: &Connection, from_version: i64) -> Result<()> {
@@ -988,8 +1021,9 @@ fn run_schema_migrations(conn: &Connection, from_version: i64) -> Result<()> {
                 > 0;
             if !has_col {
                 conn.execute_batch(
-                    "ALTER TABLE outbound_queue ADD COLUMN retry_after INTEGER NOT NULL DEFAULT 0;"
-                ).map_err(db_err)?;
+                    "ALTER TABLE outbound_queue ADD COLUMN retry_after INTEGER NOT NULL DEFAULT 0;",
+                )
+                .map_err(db_err)?;
             }
         }
 
@@ -1003,8 +1037,9 @@ fn run_schema_migrations(conn: &Connection, from_version: i64) -> Result<()> {
                     options_json TEXT NOT NULL,
                     created_at INTEGER NOT NULL,
                     PRIMARY KEY (chat_jid, poll_id)
-                );"
-            ).map_err(db_err)?;
+                );",
+            )
+            .map_err(db_err)?;
         }
 
         if from_version < 5 {
@@ -1038,8 +1073,9 @@ fn run_schema_migrations(conn: &Connection, from_version: i64) -> Result<()> {
             conn.execute_batch(
                 "UPDATE outbound_queue SET payload_json = json_object('text', payload)
                  WHERE op_kind = 'text' AND payload_json = '{}'
-                 AND payload != '';"
-            ).map_err(db_err)?;
+                 AND payload != '';",
+            )
+            .map_err(db_err)?;
 
             // Add better index for the typed queue
             conn.execute_batch(
@@ -1096,7 +1132,7 @@ fn run_schema_migrations(conn: &Connection, from_version: i64) -> Result<()> {
                     assigned_at INTEGER NOT NULL,
                     PRIMARY KEY (chat_jid, label_id)
                 );
-                CREATE INDEX IF NOT EXISTS idx_chat_labels_jid ON chat_labels(chat_jid);"
+                CREATE INDEX IF NOT EXISTS idx_chat_labels_jid ON chat_labels(chat_jid);",
             )
             .map_err(db_err)?;
         }
@@ -1105,7 +1141,7 @@ fn run_schema_migrations(conn: &Connection, from_version: i64) -> Result<()> {
             // v10: AI triage moved out of the bridge into whatsrust-pilot (own database).
             conn.execute_batch(
                 "DROP INDEX IF EXISTS idx_chat_triage_updated;
-                 DROP TABLE IF EXISTS chat_triage;"
+                 DROP TABLE IF EXISTS chat_triage;",
             )
             .map_err(db_err)?;
         }
@@ -1198,15 +1234,32 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let store = Store::new(&root.join("whatsapp.db")).unwrap();
         store
-            .insert_inbound("c@s.whatsapp.net", "c@s.whatsapp.net", "V1", "audio", Some("[voice 12s]"), 100, Some("d/V1.ogg"))
+            .insert_inbound(
+                "c@s.whatsapp.net",
+                "c@s.whatsapp.net",
+                "V1",
+                "audio",
+                Some("[voice 12s]"),
+                100,
+                Some("d/V1.ogg"),
+            )
             .await
             .unwrap();
 
-        assert_eq!(store.inbound_chat_jid("V1").await.unwrap().as_deref(), Some("c@s.whatsapp.net"));
-        assert!(store.set_inbound_transcript("V1", "as provas são dia 15").await.unwrap());
+        assert_eq!(
+            store.inbound_chat_jid("V1").await.unwrap().as_deref(),
+            Some("c@s.whatsapp.net")
+        );
+        assert!(store
+            .set_inbound_transcript("V1", "as provas são dia 15")
+            .await
+            .unwrap());
         assert!(!store.set_inbound_transcript("missing", "x").await.unwrap());
 
-        let rows = store.search_inbound(None, Some("provas"), 10, None).await.unwrap();
+        let rows = store
+            .search_inbound(None, Some("provas"), 10, None)
+            .await
+            .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].transcript.as_deref(), Some("as provas são dia 15"));
 
@@ -1228,11 +1281,19 @@ mod tests {
         let store = Store::new(&root.join("whatsapp.db")).unwrap();
         assert!(store.signal().is_none());
         // No mapping is known before the Signal store is open, or on a new one.
-        assert!(store.get_lid_mapping("100000000000001").await.unwrap().is_none());
+        assert!(store
+            .get_lid_mapping("100000000000001")
+            .await
+            .unwrap()
+            .is_none());
 
         store.open_signal().await.unwrap();
         assert!(store.signal_path().exists());
-        assert!(store.get_pn_mapping("5511999999999").await.unwrap().is_none());
+        assert!(store
+            .get_pn_mapping("5511999999999")
+            .await
+            .unwrap()
+            .is_none());
         // Resetting a store that was never paired is a no-op, not an error.
         store.clear_device().await.unwrap();
 
@@ -1242,8 +1303,16 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert!(names.iter().any(|n| n.starts_with("whatsapp_backup_")), "{names:?}");
-        assert!(names.iter().any(|n| n.starts_with("whatsapp_signal_backup_")), "{names:?}");
+        assert!(
+            names.iter().any(|n| n.starts_with("whatsapp_backup_")),
+            "{names:?}"
+        );
+        assert!(
+            names
+                .iter()
+                .any(|n| n.starts_with("whatsapp_signal_backup_")),
+            "{names:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1325,7 +1394,11 @@ mod tests {
         let backup_path = store.perform_backup(&backup_dir, 3).unwrap();
 
         let dir_mode = std::fs::metadata(&backup_dir).unwrap().permissions().mode() & 0o777;
-        let file_mode = std::fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&backup_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(dir_mode, 0o700);
         assert_eq!(file_mode, 0o600);
 

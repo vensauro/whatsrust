@@ -12,8 +12,8 @@
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use hkdf::Hkdf;
-use waproto::prelude::ProtoMessage;
 use sha2::Sha256;
+use waproto::prelude::ProtoMessage;
 use waproto::whatsapp as wa;
 
 /// Generate a random 32-byte poll encryption key.
@@ -58,7 +58,10 @@ pub fn decrypt_poll_vote(
     iv: &[u8],
 ) -> anyhow::Result<Vec<Vec<u8>>> {
     if iv.len() != 12 {
-        anyhow::bail!("invalid poll vote IV length: expected 12 bytes, got {}", iv.len());
+        anyhow::bail!(
+            "invalid poll vote IV length: expected 12 bytes, got {}",
+            iv.len()
+        );
     }
     let key = derive_key(enc_key);
     let cipher = Aes256Gcm::new_from_slice(&key)?;

@@ -37,8 +37,14 @@ impl TranscriptionOptions {
     /// Fill what the caller left out from the environment: `WHISPER_LANGUAGE` for the language.
     /// Applied to every job, whether it came from auto-transcription, the API, the CLI or MCP.
     pub fn with_env_defaults(mut self) -> Self {
-        if self.language.as_deref().map_or(true, |l| l.trim().is_empty()) {
-            self.language = std::env::var("WHISPER_LANGUAGE").ok().filter(|l| !l.trim().is_empty());
+        if self
+            .language
+            .as_deref()
+            .map_or(true, |l| l.trim().is_empty())
+        {
+            self.language = std::env::var("WHISPER_LANGUAGE")
+                .ok()
+                .filter(|l| !l.trim().is_empty());
         }
         self
     }
@@ -60,7 +66,10 @@ pub struct TranscriptionResult {
 #[serde(tag = "status")]
 pub enum JobStatus {
     #[serde(rename = "queued")]
-    Queued { queue_position: usize, enqueued_at: i64 },
+    Queued {
+        queue_position: usize,
+        enqueued_at: i64,
+    },
     #[serde(rename = "processing")]
     Processing { started_at: i64 },
     #[serde(rename = "completed")]
@@ -156,7 +165,12 @@ impl TranscriptionQueue {
                         info!(job_id = %job.job_id, "transcription job completed successfully");
 
                         let mut s = worker_state.write();
-                        s.jobs.insert(job.job_id.clone(), JobStatus::Completed { result: result.clone() });
+                        s.jobs.insert(
+                            job.job_id.clone(),
+                            JobStatus::Completed {
+                                result: result.clone(),
+                            },
+                        );
                         s.active_job = None;
 
                         if let Some(reply) = job.response_tx {
@@ -168,10 +182,13 @@ impl TranscriptionQueue {
                         warn!(job_id = %job.job_id, error = %err_msg, "transcription job failed");
 
                         let mut s = worker_state.write();
-                        s.jobs.insert(job.job_id.clone(), JobStatus::Failed {
-                            error: err_msg.clone(),
-                            failed_at: now,
-                        });
+                        s.jobs.insert(
+                            job.job_id.clone(),
+                            JobStatus::Failed {
+                                error: err_msg.clone(),
+                                failed_at: now,
+                            },
+                        );
                         s.active_job = None;
 
                         if let Some(reply) = job.response_tx {
@@ -206,7 +223,10 @@ impl TranscriptionQueue {
         &self,
         audio_path: PathBuf,
         options: TranscriptionOptions,
-    ) -> Result<(String, oneshot::Receiver<std::result::Result<TranscriptionResult, String>>)> {
+    ) -> Result<(
+        String,
+        oneshot::Receiver<std::result::Result<TranscriptionResult, String>>,
+    )> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let job_id = self.push(audio_path, options, Some(reply_tx)).await?;
         Ok((job_id, reply_rx))
@@ -269,7 +289,10 @@ impl TranscriptionQueue {
             Ok(Ok(Ok(res))) => Ok(res),
             Ok(Ok(Err(err))) => anyhow::bail!("transcription failed: {err}"),
             Ok(Err(_)) => anyhow::bail!("transcription worker canceled request"),
-            Err(_) => anyhow::bail!("transcription timed out after {}s (job ID: {job_id})", timeout.as_secs()),
+            Err(_) => anyhow::bail!(
+                "transcription timed out after {}s (job ID: {job_id})",
+                timeout.as_secs()
+            ),
         }
     }
 
@@ -308,7 +331,9 @@ impl Default for TranscriptionQueue {
 /// Whether a Whisper backend (API key or local CLI) is available.
 pub fn whisper_configured() -> bool {
     local_model_path().is_some()
-        || std::env::var("WHISPER_API_KEY").or_else(|_| std::env::var("OPENAI_API_KEY")).is_ok_and(|k| !k.trim().is_empty())
+        || std::env::var("WHISPER_API_KEY")
+            .or_else(|_| std::env::var("OPENAI_API_KEY"))
+            .is_ok_and(|k| !k.trim().is_empty())
         || find_local_whisper_command().is_some()
 }
 
@@ -316,7 +341,12 @@ pub fn whisper_configured() -> bool {
 /// `WHISPER_AUTO` is not set to `0`, `false` or `off`.
 pub fn auto_transcribe_enabled() -> bool {
     let off = std::env::var("WHISPER_AUTO")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
         .unwrap_or(false);
     !off && whisper_configured()
 }
@@ -394,18 +424,32 @@ pub fn spawn_auto_transcriber(
                 announced = true;
             }
             // Already written by the bridge before the event; returns the existing path.
-            let Some(path) = crate::download::auto_save_inbound_media(&inbound.id, &inbound.content) else {
+            let Some(path) =
+                crate::download::auto_save_inbound_media(&inbound.id, &inbound.content)
+            else {
                 warn!(message_id = %inbound.id, "audio could not be saved; not transcribed");
                 continue;
             };
             let (queue, store, event_tx) = (queue.clone(), store.clone(), event_tx.clone());
             let (chat_jid, message_id) = (inbound.jid.clone(), inbound.id.clone());
             tokio::spawn(async move {
-                match transcribe_message(&queue, &store, &event_tx, &chat_jid, &message_id, PathBuf::from(path), auto_options())
-                    .await
+                match transcribe_message(
+                    &queue,
+                    &store,
+                    &event_tx,
+                    &chat_jid,
+                    &message_id,
+                    PathBuf::from(path),
+                    auto_options(),
+                )
+                .await
                 {
-                    Ok(r) => info!(message_id = %message_id, chars = r.text.len(), "audio transcribed"),
-                    Err(e) => warn!(message_id = %message_id, error = %format!("{e:#}"), "audio transcription failed"),
+                    Ok(r) => {
+                        info!(message_id = %message_id, chars = r.text.len(), "audio transcribed")
+                    }
+                    Err(e) => {
+                        warn!(message_id = %message_id, error = %format!("{e:#}"), "audio transcription failed")
+                    }
                 }
             });
         }
@@ -456,7 +500,9 @@ async fn execute_whisper_transcription(
     if let Some(key) = api_key {
         let api_url = std::env::var("WHISPER_API_URL")
             .unwrap_or_else(|_| "https://api.openai.com/v1/audio/transcriptions".to_string());
-        let model = options.model.clone()
+        let model = options
+            .model
+            .clone()
             .or_else(|| std::env::var("WHISPER_MODEL").ok())
             .unwrap_or_else(|| "whisper-1".to_string());
 
@@ -465,13 +511,18 @@ async fn execute_whisper_transcription(
         if is_chat_url(&api_url) {
             let wav = maybe_convert_to_wav(audio_path).await?;
             if wav.is_none() && !has_extension(audio_path, &["wav", "mp3"]) {
-                anyhow::bail!("chat-completions transcription needs ffmpeg to convert {} to WAV", audio_path.display());
+                anyhow::bail!(
+                    "chat-completions transcription needs ffmpeg to convert {} to WAV",
+                    audio_path.display()
+                );
             }
             let target = wav.clone().unwrap_or_else(|| audio_path.to_path_buf());
             let opts = options.clone();
-            let res = tokio::task::spawn_blocking(move || call_chat_transcription(&api_url, &key, &model, &target, &opts))
-                .await
-                .map_err(|e| anyhow::anyhow!("API task panicked: {e}"));
+            let res = tokio::task::spawn_blocking(move || {
+                call_chat_transcription(&api_url, &key, &model, &target, &opts)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("API task panicked: {e}"));
             if let Some(temp) = wav {
                 let _ = tokio::fs::remove_file(temp).await;
             }
@@ -502,7 +553,11 @@ async fn execute_whisper_transcription(
 
 /// `WHISPER_MODEL_PATH`: a ggml Whisper model for in-process transcription.
 fn local_model_path() -> Option<PathBuf> {
-    std::env::var("WHISPER_MODEL_PATH").ok().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).map(PathBuf::from)
+    std::env::var("WHISPER_MODEL_PATH")
+        .ok()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Decode any audio to 16 kHz mono f32 samples with ffmpeg (what whisper.cpp wants).
@@ -516,9 +571,17 @@ async fn decode_to_16k_mono(audio_path: &Path) -> Result<Vec<f32>> {
         .await
         .context("failed to run ffmpeg (needed for local Whisper)")?;
     if !out.status.success() {
-        anyhow::bail!("ffmpeg could not decode {}: {}", audio_path.display(), String::from_utf8_lossy(&out.stderr).trim());
+        anyhow::bail!(
+            "ffmpeg could not decode {}: {}",
+            audio_path.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
-    Ok(out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+    Ok(out
+        .stdout
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect())
 }
 
 /// whisper.cpp in-process. The model is loaded on first use and kept for later jobs.
@@ -534,7 +597,11 @@ mod local {
 
     static MODEL: Mutex<Option<(PathBuf, WhisperContext)>> = Mutex::new(None);
 
-    pub fn transcribe(model: &Path, samples: &[f32], options: &TranscriptionOptions) -> Result<String> {
+    pub fn transcribe(
+        model: &Path,
+        samples: &[f32],
+        options: &TranscriptionOptions,
+    ) -> Result<String> {
         if samples.is_empty() {
             return Ok(String::new());
         }
@@ -545,23 +612,33 @@ mod local {
             }
             let started = std::time::Instant::now();
             let ctx = WhisperContext::new_with_params(model, WhisperContextParameters::default())
-                .map_err(|e| anyhow::anyhow!("failed to load Whisper model {}: {e}", model.display()))?;
+                .map_err(|e| {
+                anyhow::anyhow!("failed to load Whisper model {}: {e}", model.display())
+            })?;
             tracing::info!(model = %model.display(), ms = started.elapsed().as_millis() as u64, "local Whisper model loaded");
             *guard = Some((model.to_path_buf(), ctx));
         }
         let (_, ctx) = guard.as_ref().expect("model loaded above");
-        let mut state = ctx.create_state().context("failed to create Whisper state")?;
+        let mut state = ctx
+            .create_state()
+            .context("failed to create Whisper state")?;
 
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         params.set_print_progress(false);
         params.set_print_special(false);
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
-        let threads = std::thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(4);
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get() as i32)
+            .unwrap_or(4);
         params.set_n_threads(threads.clamp(1, 8));
         // whisper.cpp assumes English when no language is set (and then translates other
         // languages): without one, ask it to detect the language instead.
-        let lang = options.language.as_deref().map(normalize_language).unwrap_or_else(|| "auto".into());
+        let lang = options
+            .language
+            .as_deref()
+            .map(normalize_language)
+            .unwrap_or_else(|| "auto".into());
         params.set_language(Some(&lang));
         if let Some(p) = options.prompt.as_deref() {
             params.set_initial_prompt(p);
@@ -570,7 +647,9 @@ mod local {
             params.set_temperature(t);
         }
 
-        state.full(params, samples).map_err(|e| anyhow::anyhow!("Whisper inference failed: {e}"))?;
+        state
+            .full(params, samples)
+            .map_err(|e| anyhow::anyhow!("Whisper inference failed: {e}"))?;
         let mut text = String::new();
         for segment in state.as_iter() {
             text.push_str(&segment.to_string());
@@ -592,14 +671,34 @@ mod local {
 /// Drop Whisper's usual output on silence (`[Música]`, "Obrigado por assistir", ...) and tidy spaces.
 fn clean_transcript(raw: &str) -> String {
     let mut text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    for tag in ["[Música]", "[música]", "(Música)", "(música)", "[Music]", "[music]", "(music)", "[silence]", "[BLANK_AUDIO]", "♪"] {
+    for tag in [
+        "[Música]",
+        "[música]",
+        "(Música)",
+        "(música)",
+        "[Music]",
+        "[music]",
+        "(music)",
+        "[silence]",
+        "[BLANK_AUDIO]",
+        "♪",
+    ] {
         text = text.replace(tag, "");
     }
     let text = text.trim().to_string();
-    let bare: String = text.to_lowercase().chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect();
+    let bare: String = text
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect();
     let bare = bare.split_whitespace().collect::<Vec<_>>().join(" ");
-    const SILENCE: [&str; 5] =
-        ["obrigado por assistir", "obrigada por assistir", "thank you for watching", "legendas pela comunidade amaraorg", ""];
+    const SILENCE: [&str; 5] = [
+        "obrigado por assistir",
+        "obrigada por assistir",
+        "thank you for watching",
+        "legendas pela comunidade amaraorg",
+        "",
+    ];
     if SILENCE.contains(&bare.as_str()) {
         return String::new();
     }
@@ -643,7 +742,11 @@ fn call_chat_transcription(
     use base64::Engine;
     let bytes = std::fs::read(audio_path)
         .with_context(|| format!("failed to read audio file {}", audio_path.display()))?;
-    let format = if has_extension(audio_path, &["mp3"]) { "mp3" } else { "wav" };
+    let format = if has_extension(audio_path, &["mp3"]) {
+        "mp3"
+    } else {
+        "wav"
+    };
     let mut body = serde_json::json!({
         "model": model,
         "messages": [{
@@ -672,10 +775,16 @@ fn call_chat_transcription(
     let status = response.status();
     use std::io::Read;
     let mut resp_str = String::new();
-    response.body_mut().as_reader().read_to_string(&mut resp_str)
+    response
+        .body_mut()
+        .as_reader()
+        .read_to_string(&mut resp_str)
         .context("failed reading transcription response body")?;
     if !status.is_success() {
-        anyhow::bail!("transcription API returned HTTP {status}: {}", resp_str.chars().take(500).collect::<String>());
+        anyhow::bail!(
+            "transcription API returned HTTP {status}: {}",
+            resp_str.chars().take(500).collect::<String>()
+        );
     }
     parse_chat_transcript(&resp_str)
 }
@@ -742,8 +851,13 @@ fn call_whisper_api(
         .unwrap_or("audio.ogg");
 
     let mime = crate::download::extension_for_mime(
-        audio_path.extension().and_then(|e| e.to_str()).unwrap_or("")
-    ).map(|ext| format!("audio/{ext}")).unwrap_or_else(|| "audio/ogg".to_string());
+        audio_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or(""),
+    )
+    .map(|ext| format!("audio/{ext}"))
+    .unwrap_or_else(|| "audio/ogg".to_string());
 
     let boundary = format!("----WhatsrustBoundary{:x}", rand::random::<u64>());
     let mut body = Vec::new();
@@ -774,13 +888,19 @@ fn call_whisper_api(
 
     let mut response = ureq::post(url)
         .header("Authorization", &format!("Bearer {api_key}"))
-        .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+        .header(
+            "Content-Type",
+            &format!("multipart/form-data; boundary={boundary}"),
+        )
         .send(&body)
         .map_err(|e| anyhow::anyhow!("Whisper API request failed to {url}: {e}"))?;
 
     use std::io::Read;
     let mut resp_str = String::new();
-    response.body_mut().as_reader().read_to_string(&mut resp_str)
+    response
+        .body_mut()
+        .as_reader()
+        .read_to_string(&mut resp_str)
         .context("failed reading Whisper API response body")?;
 
     #[derive(Deserialize)]
@@ -796,12 +916,17 @@ fn call_whisper_api(
         anyhow::bail!("Whisper API returned error: {err}");
     }
 
-    parsed.text.context("Whisper API response missing 'text' field")
+    parsed
+        .text
+        .context("Whisper API response missing 'text' field")
 }
 
 fn add_multipart_field(body: &mut Vec<u8>, boundary: &str, name: &str, value: &str) {
     body.extend_from_slice(
-        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes(),
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+        )
+        .as_bytes(),
     );
 }
 
@@ -834,7 +959,9 @@ async fn call_local_whisper(
 
     let mut cmd = tokio::process::Command::new(whisper_cmd);
     // whisper.cpp: no timestamps in the output.
-    if !whisper_cmd.to_ascii_lowercase().ends_with("whisper") && !whisper_cmd.to_ascii_lowercase().ends_with("whisper.exe") {
+    if !whisper_cmd.to_ascii_lowercase().ends_with("whisper")
+        && !whisper_cmd.to_ascii_lowercase().ends_with("whisper.exe")
+    {
         cmd.arg("-nt");
     }
     cmd.arg(target_audio);
@@ -846,7 +973,9 @@ async fn call_local_whisper(
         cmd.arg("-l").arg(lang);
     }
 
-    let output = cmd.output().await
+    let output = cmd
+        .output()
+        .await
         .with_context(|| format!("failed to execute whisper command '{whisper_cmd}'"))?;
 
     // Clean up temporary WAV file if created
@@ -856,7 +985,10 @@ async fn call_local_whisper(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("whisper command failed (status: {}): {stderr}", output.status);
+        anyhow::bail!(
+            "whisper command failed (status: {}): {stderr}",
+            output.status
+        );
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -865,7 +997,11 @@ async fn call_local_whisper(
 
 /// Convert audio to 16kHz mono WAV using ffmpeg if available and needed.
 async fn maybe_convert_to_wav(audio_path: &Path) -> Result<Option<PathBuf>> {
-    let ext = audio_path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let ext = audio_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
     if ext == "wav" {
         return Ok(None);
     }
@@ -917,7 +1053,11 @@ mod tests {
 
     #[test]
     fn test_explicit_language_beats_env_default() {
-        let o = TranscriptionOptions { language: Some("en".into()), ..Default::default() }.with_env_defaults();
+        let o = TranscriptionOptions {
+            language: Some("en".into()),
+            ..Default::default()
+        }
+        .with_env_defaults();
         assert_eq!(o.language.as_deref(), Some("en"));
     }
 
@@ -926,18 +1066,29 @@ mod tests {
         assert_eq!(clean_transcript("  Oi,   tudo bem?\n "), "Oi, tudo bem?");
         assert_eq!(clean_transcript(" [Música] "), "");
         assert_eq!(clean_transcript("Obrigado por assistir!"), "");
-        assert_eq!(clean_transcript("[Música] vou ver as datas"), "vou ver as datas");
+        assert_eq!(
+            clean_transcript("[Música] vou ver as datas"),
+            "vou ver as datas"
+        );
     }
 
     #[test]
     fn test_chat_backend_detection_and_parsing() {
-        assert!(is_chat_url("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"));
+        assert!(is_chat_url(
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        ));
         assert!(is_chat_url("http://x/v1/chat/completions/"));
-        assert!(!is_chat_url("https://api.openai.com/v1/audio/transcriptions"));
-        let resp = r#"{"choices":[{"message":{"role":"assistant","content":"  oi, tudo bem?\n"}}]}"#;
+        assert!(!is_chat_url(
+            "https://api.openai.com/v1/audio/transcriptions"
+        ));
+        let resp =
+            r#"{"choices":[{"message":{"role":"assistant","content":"  oi, tudo bem?\n"}}]}"#;
         assert_eq!(parse_chat_transcript(resp).unwrap(), "oi, tudo bem?");
         assert!(parse_chat_transcript(r#"{"error":{"message":"bad"}}"#).is_err());
-        let p = chat_transcription_prompt(&TranscriptionOptions { language: Some("pt".into()), ..Default::default() });
+        let p = chat_transcription_prompt(&TranscriptionOptions {
+            language: Some("pt".into()),
+            ..Default::default()
+        });
         assert!(p.contains("'pt'"));
     }
 
@@ -946,7 +1097,8 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn live_transcription() {
-        let path = PathBuf::from(std::env::var("TRANSCRIBE_TEST_FILE").expect("set TRANSCRIBE_TEST_FILE"));
+        let path =
+            PathBuf::from(std::env::var("TRANSCRIBE_TEST_FILE").expect("set TRANSCRIBE_TEST_FILE"));
         let queue = TranscriptionQueue::new();
         let res = queue
             .enqueue_and_wait(path, auto_options(), Duration::from_secs(120))

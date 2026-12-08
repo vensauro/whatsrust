@@ -16,6 +16,7 @@ mod api;
 mod bridge;
 mod bridge_events;
 mod dedup;
+mod download;
 mod instance_lock;
 mod media_utils;
 mod outbound;
@@ -23,7 +24,6 @@ mod polls;
 pub mod qr;
 mod read_receipts;
 mod storage;
-mod download;
 mod transcribe;
 
 use std::path::{Path, PathBuf};
@@ -181,10 +181,22 @@ async fn async_main() -> Result<()> {
                 if msg.flags.is_view_once {
                     parts.push("view-once".to_string());
                 }
-                if parts.is_empty() { String::new() } else { format!(" [{}]", parts.join(",")) }
+                if parts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", parts.join(","))
+                }
             };
-            let name_tag = if msg.push_name.is_empty() { String::new() } else { format!(" ~{}", msg.push_name) };
-            let prompt = if bridge_for_rx.is_connected() { "> " } else { "" };
+            let name_tag = if msg.push_name.is_empty() {
+                String::new()
+            } else {
+                format!(" ~{}", msg.push_name)
+            };
+            let prompt = if bridge_for_rx.is_connected() {
+                "> "
+            } else {
+                ""
+            };
             let line = format!(
                 "\n<< [{}] {}{} ({}){}{}: {}\n{prompt}",
                 msg.jid,
@@ -351,10 +363,8 @@ async fn async_main() -> Result<()> {
                                 continue;
                             }
                             let path = std::path::Path::new(parts[2]);
-                            let filename = path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("file");
+                            let filename =
+                                path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
                             match read_local_media_file(path) {
                                 Ok(data) => {
                                     let mime = match path.extension().and_then(|e| e.to_str()) {
@@ -414,7 +424,9 @@ async fn async_main() -> Result<()> {
                                 )
                                 .await
                             {
-                                Ok(()) => println!(">> reacted {} (from_me={})", react_parts[3], from_me),
+                                Ok(()) => {
+                                    println!(">> reacted {} (from_me={})", react_parts[3], from_me)
+                                }
                                 Err(e) => println!("!! react failed: {e}"),
                             }
                         }
@@ -430,7 +442,12 @@ async fn async_main() -> Result<()> {
                                 react_parts.get(4).copied(),
                             );
                             match bridge_for_repl
-                                .remove_reaction(react_parts[1], react_parts[2], sender_jid.as_deref(), from_me)
+                                .remove_reaction(
+                                    react_parts[1],
+                                    react_parts[2],
+                                    sender_jid.as_deref(),
+                                    from_me,
+                                )
                                 .await
                             {
                                 Ok(()) => println!(">> reaction removed (from_me={})", from_me),
@@ -476,7 +493,9 @@ async fn async_main() -> Result<()> {
                                         .send_view_once_image(vo_parts[1], data, mime, caption)
                                         .await
                                     {
-                                        Ok(()) => println!(">> view-once image sent to {}", vo_parts[1]),
+                                        Ok(()) => {
+                                            println!(">> view-once image sent to {}", vo_parts[1])
+                                        }
                                         Err(e) => println!("!! vo-image failed: {e}"),
                                     }
                                 }
@@ -503,7 +522,9 @@ async fn async_main() -> Result<()> {
                                         .send_view_once_video(vo_parts[1], data, mime, caption)
                                         .await
                                     {
-                                        Ok(()) => println!(">> view-once video sent to {}", vo_parts[1]),
+                                        Ok(()) => {
+                                            println!(">> view-once video sent to {}", vo_parts[1])
+                                        }
                                         Err(e) => println!("!! vo-video failed: {e}"),
                                     }
                                 }
@@ -528,7 +549,9 @@ async fn async_main() -> Result<()> {
                             let rest = poll_parts[3];
                             let segments: Vec<&str> = rest.split('|').collect();
                             if segments.len() < 2 {
-                                println!("!! need at least a question and one option separated by |");
+                                println!(
+                                    "!! need at least a question and one option separated by |"
+                                );
                                 continue;
                             }
                             let question = segments[0].trim();
@@ -541,7 +564,10 @@ async fn async_main() -> Result<()> {
                                 println!("!! need at least one option");
                                 continue;
                             }
-                            match bridge_for_repl.send_poll(jid, question, &options, count).await {
+                            match bridge_for_repl
+                                .send_poll(jid, question, &options, count)
+                                .await
+                            {
                                 Ok(id) => println!(">> poll sent to {} (id: {})", jid, id),
                                 Err(e) => println!("!! poll failed: {e}"),
                             }
@@ -657,7 +683,10 @@ async fn async_main() -> Result<()> {
                             let jid = parts[1].to_string();
                             println!(">> sending original message...");
                             match bridge_for_repl
-                                .send_message_with_id(&jid, "EDIT-TEST: This will change in 3 seconds...")
+                                .send_message_with_id(
+                                    &jid,
+                                    "EDIT-TEST: This will change in 3 seconds...",
+                                )
                                 .await
                             {
                                 Ok(id) => {
@@ -692,7 +721,10 @@ async fn async_main() -> Result<()> {
                             let jid = parts[1].to_string();
                             println!(">> sending message to delete in 5s...");
                             match bridge_for_repl
-                                .send_message_with_id(&jid, "DELETE-TEST: This will be deleted in 5 seconds...")
+                                .send_message_with_id(
+                                    &jid,
+                                    "DELETE-TEST: This will be deleted in 5 seconds...",
+                                )
                                 .await
                             {
                                 Ok(id) => {
@@ -713,17 +745,20 @@ async fn async_main() -> Result<()> {
                                 bridge_for_repl.is_connected()
                             );
                         }
-                        "groups" => {
-                            match bridge_for_repl.get_joined_groups().await {
-                                Ok(groups) => {
-                                    println!("joined {} groups:", groups.len());
-                                    for g in &groups {
-                                        println!("  {} — {} ({} members)", g.jid, g.subject, g.participants.len());
-                                    }
+                        "groups" => match bridge_for_repl.get_joined_groups().await {
+                            Ok(groups) => {
+                                println!("joined {} groups:", groups.len());
+                                for g in &groups {
+                                    println!(
+                                        "  {} — {} ({} members)",
+                                        g.jid,
+                                        g.subject,
+                                        g.participants.len()
+                                    );
                                 }
-                                Err(e) => eprintln!("error: {e}"),
                             }
-                        }
+                            Err(e) => eprintln!("error: {e}"),
+                        },
                         "group-info" => {
                             if parts.len() < 2 {
                                 eprintln!("usage: group-info <group-jid>");
@@ -770,7 +805,11 @@ async fn async_main() -> Result<()> {
                                 match bridge_for_repl.add_participants(jid, &phones).await {
                                     Ok(results) => {
                                         for (p, status) in &results {
-                                            println!("  {} → {}", p, status.as_deref().unwrap_or("ok"));
+                                            println!(
+                                                "  {} → {}",
+                                                p,
+                                                status.as_deref().unwrap_or("ok")
+                                            );
                                         }
                                     }
                                     Err(e) => eprintln!("error: {e}"),
@@ -786,7 +825,11 @@ async fn async_main() -> Result<()> {
                                 match bridge_for_repl.remove_participants(jid, &phones).await {
                                     Ok(results) => {
                                         for (p, status) in &results {
-                                            println!("  {} → {}", p, status.as_deref().unwrap_or("ok"));
+                                            println!(
+                                                "  {} → {}",
+                                                p,
+                                                status.as_deref().unwrap_or("ok")
+                                            );
                                         }
                                     }
                                     Err(e) => eprintln!("error: {e}"),
@@ -892,7 +935,10 @@ async fn async_main() -> Result<()> {
                             } else {
                                 let sender = parts.get(3).map(|s| *s);
                                 let from_me = parts.get(4).map(|v| *v != "false").unwrap_or(true);
-                                match bridge_for_repl.delete_message_for_me(parts[1], parts[2], sender, from_me).await {
+                                match bridge_for_repl
+                                    .delete_message_for_me(parts[1], parts[2], sender, from_me)
+                                    .await
+                                {
                                     Ok(()) => println!("ok"),
                                     Err(e) => eprintln!("error: {e}"),
                                 }
@@ -905,9 +951,13 @@ async fn async_main() -> Result<()> {
                                 let sender = parts.get(3).map(|s| *s);
                                 let from_me = parts.get(4).map(|v| *v != "false").unwrap_or(true);
                                 let result = if parts[0] == "star" {
-                                    bridge_for_repl.star_message(parts[1], parts[2], sender, from_me).await
+                                    bridge_for_repl
+                                        .star_message(parts[1], parts[2], sender, from_me)
+                                        .await
                                 } else {
-                                    bridge_for_repl.unstar_message(parts[1], parts[2], sender, from_me).await
+                                    bridge_for_repl
+                                        .unstar_message(parts[1], parts[2], sender, from_me)
+                                        .await
                                 };
                                 match result {
                                     Ok(()) => println!("ok"),
@@ -920,7 +970,8 @@ async fn async_main() -> Result<()> {
                                 println!("usage: status-text <recipients> <text>");
                                 continue;
                             }
-                            let recipients: Vec<String> = parts[1].split(',').map(|s| s.trim().to_string()).collect();
+                            let recipients: Vec<String> =
+                                parts[1].split(',').map(|s| s.trim().to_string()).collect();
                             let text = parts[2..].join(" ");
                             match bridge_for_repl
                                 .send_status_text(&recipients, &text, 0xFF1E6E4F, 0, None)
@@ -935,7 +986,8 @@ async fn async_main() -> Result<()> {
                                 println!("usage: status-revoke <recipients> <message_id>");
                                 continue;
                             }
-                            let recipients: Vec<String> = parts[1].split(',').map(|s| s.trim().to_string()).collect();
+                            let recipients: Vec<String> =
+                                parts[1].split(',').map(|s| s.trim().to_string()).collect();
                             match bridge_for_repl
                                 .revoke_status(&recipients, parts[2], None)
                                 .await
@@ -1011,16 +1063,27 @@ fn init_daemon_logging() -> Vec<tracing_appender::non_blocking::WorkerGuard> {
     let mut guards = Vec::new();
     let (console, guard) = tracing_appender::non_blocking(std::io::stdout());
     guards.push(guard);
-    let console_layer = tracing_subscriber::fmt::layer().with_writer(console).with_filter(filter());
+    let console_layer = tracing_subscriber::fmt::layer()
+        .with_writer(console)
+        .with_filter(filter());
 
-    let file_layer = std::env::var("WHATSRUST_LOG_DIR").ok().filter(|d| !d.trim().is_empty()).map(|dir| {
-        let appender = tracing_appender::rolling::daily(dir, "whatsrust.log");
-        let (file, guard) = tracing_appender::non_blocking(appender);
-        guards.push(guard);
-        tracing_subscriber::fmt::layer().with_writer(file).with_ansi(false).with_filter(filter())
-    });
+    let file_layer = std::env::var("WHATSRUST_LOG_DIR")
+        .ok()
+        .filter(|d| !d.trim().is_empty())
+        .map(|dir| {
+            let appender = tracing_appender::rolling::daily(dir, "whatsrust.log");
+            let (file, guard) = tracing_appender::non_blocking(appender);
+            guards.push(guard);
+            tracing_subscriber::fmt::layer()
+                .with_writer(file)
+                .with_ansi(false)
+                .with_filter(filter())
+        });
 
-    tracing_subscriber::registry().with(console_layer).with(file_layer).init();
+    tracing_subscriber::registry()
+        .with(console_layer)
+        .with(file_layer)
+        .init();
     guards
 }
 
@@ -1089,7 +1152,8 @@ async fn cli_main(args: &[String]) -> Result<()> {
         }
         "group-info" => {
             require_args(args, 2, "group-info <jid>")?;
-            let (status, body) = api::cli_get(port, &format!("/api/group-info?jid={}", args[1])).await?;
+            let (status, body) =
+                api::cli_get(port, &format!("/api/group-info?jid={}", args[1])).await?;
             print_json_result(status, &body)?;
             Ok(())
         }
@@ -1104,7 +1168,8 @@ async fn cli_main(args: &[String]) -> Result<()> {
         "reply" => {
             require_args(args, 5, "reply <jid> <msg_id> <sender_jid> <text>")?;
             let text = args[4..].join(" ");
-            let body = json!({"jid": args[1], "id": args[2], "sender": args[3], "text": text}).to_string();
+            let body =
+                json!({"jid": args[1], "id": args[2], "sender": args[3], "text": text}).to_string();
             let (status, resp) = api::cli_post(port, "/api/reply", &body).await?;
             print_json_result(status, &resp)?;
             Ok(())
@@ -1118,7 +1183,11 @@ async fn cli_main(args: &[String]) -> Result<()> {
             Ok(())
         }
         "react" => {
-            require_args(args, 4, "react <jid> <msg_id> <emoji> [from_me] [sender_jid]")?;
+            require_args(
+                args,
+                4,
+                "react <jid> <msg_id> <emoji> [from_me] [sender_jid]",
+            )?;
             let (from_me, sender_jid) = parse_cli_react_args(args)?;
             let body = json!({
                 "jid": args[1],
@@ -1155,7 +1224,11 @@ async fn cli_main(args: &[String]) -> Result<()> {
         }
         "image" => {
             require_args(args, 3, "image <jid> <path> [caption]")?;
-            let caption = if args.len() > 3 { Some(args[3..].join(" ")) } else { None };
+            let caption = if args.len() > 3 {
+                Some(args[3..].join(" "))
+            } else {
+                None
+            };
             let body = json!({"jid": args[1], "path": args[2], "caption": caption}).to_string();
             let (status, resp) = api::cli_post(port, "/api/image", &body).await?;
             print_json_result(status, &resp)?;
@@ -1163,7 +1236,11 @@ async fn cli_main(args: &[String]) -> Result<()> {
         }
         "video" => {
             require_args(args, 3, "video <jid> <path> [caption]")?;
-            let caption = if args.len() > 3 { Some(args[3..].join(" ")) } else { None };
+            let caption = if args.len() > 3 {
+                Some(args[3..].join(" "))
+            } else {
+                None
+            };
             let body = json!({"jid": args[1], "path": args[2], "caption": caption}).to_string();
             let (status, resp) = api::cli_post(port, "/api/video", &body).await?;
             print_json_result(status, &resp)?;
@@ -1213,8 +1290,14 @@ async fn cli_main(args: &[String]) -> Result<()> {
         }
         "poll" => {
             // whatsrust poll <jid> <count> <question> -- <opt1> <opt2> ...
-            require_args(args, 4, "poll <jid> <count> <question> -- <opt1> <opt2> ...")?;
-            let count: u32 = args[2].parse().map_err(|_| anyhow::anyhow!("invalid selectable count"))?;
+            require_args(
+                args,
+                4,
+                "poll <jid> <count> <question> -- <opt1> <opt2> ...",
+            )?;
+            let count: u32 = args[2]
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid selectable count"))?;
             // Find -- separator
             let sep = args.iter().position(|a| a == "--");
             let (question, options) = match sep {
@@ -1237,7 +1320,11 @@ async fn cli_main(args: &[String]) -> Result<()> {
         }
         "vo-image" | "view-once-image" => {
             require_args(args, 3, "vo-image <jid> <path> [caption]")?;
-            let caption = if args.len() > 3 { Some(args[3..].join(" ")) } else { None };
+            let caption = if args.len() > 3 {
+                Some(args[3..].join(" "))
+            } else {
+                None
+            };
             let body = json!({"jid": args[1], "path": args[2], "caption": caption}).to_string();
             let (status, resp) = api::cli_post(port, "/api/view-once-image", &body).await?;
             print_json_result(status, &resp)?;
@@ -1245,7 +1332,11 @@ async fn cli_main(args: &[String]) -> Result<()> {
         }
         "vo-video" | "view-once-video" => {
             require_args(args, 3, "vo-video <jid> <path> [caption]")?;
-            let caption = if args.len() > 3 { Some(args[3..].join(" ")) } else { None };
+            let caption = if args.len() > 3 {
+                Some(args[3..].join(" "))
+            } else {
+                None
+            };
             let body = json!({"jid": args[1], "path": args[2], "caption": caption}).to_string();
             let (status, resp) = api::cli_post(port, "/api/view-once-video", &body).await?;
             print_json_result(status, &resp)?;
@@ -1287,7 +1378,11 @@ async fn cli_main(args: &[String]) -> Result<()> {
             Ok(())
         }
         "group-create" => {
-            require_args(args, 3, "group-create <name> <participant1> [participant2] ...")?;
+            require_args(
+                args,
+                3,
+                "group-create <name> <participant1> [participant2] ...",
+            )?;
             let body = json!({"name": args[1], "participants": &args[2..]}).to_string();
             let (status, resp) = api::cli_post(port, "/api/group-create", &body).await?;
             print_json_result(status, &resp)?;
@@ -1302,7 +1397,11 @@ async fn cli_main(args: &[String]) -> Result<()> {
         }
         "group-desc" | "group-description" => {
             require_args(args, 2, "group-desc <jid> [description]")?;
-            let desc = if args.len() > 2 { Some(args[2..].join(" ")) } else { None };
+            let desc = if args.len() > 2 {
+                Some(args[2..].join(" "))
+            } else {
+                None
+            };
             let body = json!({"jid": args[1], "description": desc}).to_string();
             let (status, resp) = api::cli_post(port, "/api/group-description", &body).await?;
             print_json_result(status, &resp)?;
@@ -1317,7 +1416,8 @@ async fn cli_main(args: &[String]) -> Result<()> {
         }
         "group-invite" | "group-invite-link" => {
             require_args(args, 2, "group-invite <jid>")?;
-            let (status, resp) = api::cli_get(port, &format!("/api/group-invite-link?jid={}", args[1])).await?;
+            let (status, resp) =
+                api::cli_get(port, &format!("/api/group-invite-link?jid={}", args[1])).await?;
             print_json_result(status, &resp)?;
             Ok(())
         }
@@ -1329,30 +1429,41 @@ async fn cli_main(args: &[String]) -> Result<()> {
             Ok(())
         }
         "group-remove" => {
-            require_args(args, 3, "group-remove <jid> <participant1> [participant2] ...")?;
+            require_args(
+                args,
+                3,
+                "group-remove <jid> <participant1> [participant2] ...",
+            )?;
             let body = json!({"jid": args[1], "participants": &args[2..]}).to_string();
             let (status, resp) = api::cli_post(port, "/api/group-remove", &body).await?;
             print_json_result(status, &resp)?;
             Ok(())
         }
         "group-promote" => {
-            require_args(args, 3, "group-promote <jid> <participant1> [participant2] ...")?;
+            require_args(
+                args,
+                3,
+                "group-promote <jid> <participant1> [participant2] ...",
+            )?;
             let body = json!({"jid": args[1], "participants": &args[2..]}).to_string();
             let (status, resp) = api::cli_post(port, "/api/group-promote", &body).await?;
             print_json_result(status, &resp)?;
             Ok(())
         }
         "group-demote" => {
-            require_args(args, 3, "group-demote <jid> <participant1> [participant2] ...")?;
+            require_args(
+                args,
+                3,
+                "group-demote <jid> <participant1> [participant2] ...",
+            )?;
             let body = json!({"jid": args[1], "participants": &args[2..]}).to_string();
             let (status, resp) = api::cli_post(port, "/api/group-demote", &body).await?;
             print_json_result(status, &resp)?;
             Ok(())
         }
         // Chat management
-        "pin-chat" | "unpin-chat" | "mute-chat" | "unmute-chat"
-        | "archive-chat" | "unarchive-chat" | "mark-read" | "mark-unread"
-        | "delete-chat" => {
+        "pin-chat" | "unpin-chat" | "mute-chat" | "unmute-chat" | "archive-chat"
+        | "unarchive-chat" | "mark-read" | "mark-unread" | "delete-chat" => {
             require_args(args, 2, &format!("{} <jid>", args[0]))?;
             let endpoint = format!("/api/{}", args[0]);
             let body = json!({"jid": args[1]}).to_string();
@@ -1363,18 +1474,31 @@ async fn cli_main(args: &[String]) -> Result<()> {
         "delete-for-me" => {
             require_args(args, 3, "delete-for-me <jid> <msg_id> [sender] [from_me]")?;
             let mut payload = json!({"jid": args[1], "id": args[2]});
-            if let Some(sender) = args.get(3) { payload["sender"] = json!(sender); }
-            if let Some(fm) = args.get(4) { payload["from_me"] = json!(fm != "false"); }
-            let (status, resp) = api::cli_post(port, "/api/delete-for-me", &payload.to_string()).await?;
+            if let Some(sender) = args.get(3) {
+                payload["sender"] = json!(sender);
+            }
+            if let Some(fm) = args.get(4) {
+                payload["from_me"] = json!(fm != "false");
+            }
+            let (status, resp) =
+                api::cli_post(port, "/api/delete-for-me", &payload.to_string()).await?;
             print_json_result(status, &resp)?;
             Ok(())
         }
         "star" | "unstar" => {
-            require_args(args, 3, &format!("{} <jid> <msg_id> [sender] [from_me]", args[0]))?;
+            require_args(
+                args,
+                3,
+                &format!("{} <jid> <msg_id> [sender] [from_me]", args[0]),
+            )?;
             let endpoint = format!("/api/{}", args[0]);
             let mut payload = json!({"jid": args[1], "id": args[2]});
-            if let Some(sender) = args.get(3) { payload["sender"] = json!(sender); }
-            if let Some(fm) = args.get(4) { payload["from_me"] = json!(fm != "false"); }
+            if let Some(sender) = args.get(3) {
+                payload["sender"] = json!(sender);
+            }
+            if let Some(fm) = args.get(4) {
+                payload["from_me"] = json!(fm != "false");
+            }
             let (status, resp) = api::cli_post(port, &endpoint, &payload.to_string()).await?;
             print_json_result(status, &resp)?;
             Ok(())
@@ -1390,8 +1514,15 @@ async fn cli_main(args: &[String]) -> Result<()> {
         }
         "history" => {
             require_args(args, 2, "history <jid> [limit]")?;
-            let limit = args.get(2).and_then(|v| v.parse::<i64>().ok()).unwrap_or(20);
-            let (status, body) = api::cli_get(port, &format!("/api/history?jid={}&limit={}", args[1], limit)).await?;
+            let limit = args
+                .get(2)
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(20);
+            let (status, body) = api::cli_get(
+                port,
+                &format!("/api/history?jid={}&limit={}", args[1], limit),
+            )
+            .await?;
             print_json_result(status, &body)?;
             Ok(())
         }
@@ -1399,7 +1530,8 @@ async fn cli_main(args: &[String]) -> Result<()> {
             require_args(args, 2, "search <query> [jid]")?;
             let query = &args[1];
             let jid_param = args.get(2).map(|j| format!("&jid={j}")).unwrap_or_default();
-            let (status, body) = api::cli_get(port, &format!("/api/search?q={query}{jid_param}")).await?;
+            let (status, body) =
+                api::cli_get(port, &format!("/api/search?q={query}{jid_param}")).await?;
             print_json_result(status, &body)?;
             Ok(())
         }
@@ -1408,7 +1540,8 @@ async fn cli_main(args: &[String]) -> Result<()> {
             let body = json!({
                 "recipients": args[1].split(',').collect::<Vec<&str>>(),
                 "text": args[2..].join(" ")
-            }).to_string();
+            })
+            .to_string();
             let (status, resp) = api::cli_post(port, "/api/status-text", &body).await?;
             print_json_result(status, &resp)?;
             Ok(())
@@ -1417,14 +1550,23 @@ async fn cli_main(args: &[String]) -> Result<()> {
             require_args(args, 3, "status-image <recipients> <path> [caption]")?;
             let data = std::fs::read(&args[2])?;
             let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &data);
-            let mime = if args[2].ends_with(".png") { "image/png" } else { "image/jpeg" };
-            let caption = if args.len() > 3 { Some(args[3..].join(" ")) } else { None };
+            let mime = if args[2].ends_with(".png") {
+                "image/png"
+            } else {
+                "image/jpeg"
+            };
+            let caption = if args.len() > 3 {
+                Some(args[3..].join(" "))
+            } else {
+                None
+            };
             let body = json!({
                 "recipients": args[1].split(',').collect::<Vec<&str>>(),
                 "data": b64,
                 "mime": mime,
                 "caption": caption
-            }).to_string();
+            })
+            .to_string();
             let (status, resp) = api::cli_post(port, "/api/status-image", &body).await?;
             print_json_result(status, &resp)?;
             Ok(())
@@ -1433,13 +1575,18 @@ async fn cli_main(args: &[String]) -> Result<()> {
             require_args(args, 3, "status-video <recipients> <path> [caption]")?;
             let data = std::fs::read(&args[2])?;
             let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &data);
-            let caption = if args.len() > 3 { Some(args[3..].join(" ")) } else { None };
+            let caption = if args.len() > 3 {
+                Some(args[3..].join(" "))
+            } else {
+                None
+            };
             let body = json!({
                 "recipients": args[1].split(',').collect::<Vec<&str>>(),
                 "data": b64,
                 "mime": "video/mp4",
                 "caption": caption
-            }).to_string();
+            })
+            .to_string();
             let (status, resp) = api::cli_post(port, "/api/status-video", &body).await?;
             print_json_result(status, &resp)?;
             Ok(())
@@ -1449,7 +1596,8 @@ async fn cli_main(args: &[String]) -> Result<()> {
             let body = json!({
                 "recipients": args[1].split(',').collect::<Vec<&str>>(),
                 "message_id": args[2]
-            }).to_string();
+            })
+            .to_string();
             let (status, resp) = api::cli_post(port, "/api/status-revoke", &body).await?;
             print_json_result(status, &resp)?;
             Ok(())
@@ -1492,7 +1640,9 @@ fn parse_boolish(value: &str) -> Option<bool> {
 
 fn parse_cli_react_args(args: &[String]) -> Result<(bool, Option<String>)> {
     if args.len() > 6 {
-        anyhow::bail!("usage: whatsrust react <jid> <msg_id> <emoji> [from_me|sender_jid] [sender_jid]");
+        anyhow::bail!(
+            "usage: whatsrust react <jid> <msg_id> <emoji> [from_me|sender_jid] [sender_jid]"
+        );
     }
     Ok(parse_react_target(
         args.get(4).map(|s| s.as_str()),

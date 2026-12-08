@@ -32,11 +32,21 @@ pub enum ReadReceiptCmd {
 impl std::fmt::Debug for ReadReceiptCmd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Seen { chat_jid, message_id, .. } => {
-                f.debug_struct("Seen").field("chat", chat_jid).field("msg", message_id).finish()
-            }
+            Self::Seen {
+                chat_jid,
+                message_id,
+                ..
+            } => f
+                .debug_struct("Seen")
+                .field("chat", chat_jid)
+                .field("msg", message_id)
+                .finish(),
             Self::FlushChat { chat_jid, .. } => write!(f, "FlushChat({chat_jid})"),
-            Self::SetClient(c) => write!(f, "SetClient({})", if c.is_some() { "Some" } else { "None" }),
+            Self::SetClient(c) => write!(
+                f,
+                "SetClient({})",
+                if c.is_some() { "Some" } else { "None" }
+            ),
             Self::Stop => write!(f, "Stop"),
         }
     }
@@ -162,7 +172,11 @@ async fn send_receipt(
     };
     let group_sender = participant.and_then(|p| wacore_binary::jid::Jid::from_str(p).ok());
     if let Err(e) = client
-        .mark_as_read(&chat, group_sender.as_ref(), &msg_ids.iter().map(String::as_str).collect::<Vec<_>>())
+        .mark_as_read(
+            &chat,
+            group_sender.as_ref(),
+            &msg_ids.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
         .await
     {
         warn!(error = %e, chat = chat_jid, "failed to send batched read receipt");

@@ -5,9 +5,9 @@
 //! - External HTTP/HTTPS URLs
 //! - Auto-saving received inbound attachments to disk
 
-use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
 use crate::bridge::{InboundContent, WhatsAppBridge};
@@ -152,8 +152,13 @@ pub async fn download_from_message(
         let dest = match target_dest {
             Some(d) => {
                 if d != existing {
-                    std::fs::copy(&existing, &d)
-                        .with_context(|| format!("failed to copy from {} to {}", existing.display(), d.display()))?;
+                    std::fs::copy(&existing, &d).with_context(|| {
+                        format!(
+                            "failed to copy from {} to {}",
+                            existing.display(),
+                            d.display()
+                        )
+                    })?;
                     d
                 } else {
                     existing
@@ -164,7 +169,11 @@ pub async fn download_from_message(
 
         let meta = std::fs::metadata(&dest)
             .with_context(|| format!("failed to read metadata for {}", dest.display()))?;
-        let filename = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+        let filename = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
         let mime = mime_guess_from_path(&dest);
 
         let base64_data = if include_base64 && meta.len() <= 10 * 1024 * 1024 {
@@ -203,7 +212,11 @@ pub async fn download_from_message(
     std::fs::write(&dest, &data)
         .with_context(|| format!("failed to save downloaded media to {}", dest.display()))?;
 
-    let filename = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+    let filename = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_string();
     let base64_data = if include_base64 && data.len() <= 10 * 1024 * 1024 {
         use base64::Engine;
         Some(base64::engine::general_purpose::STANDARD.encode(&data))
@@ -280,13 +293,18 @@ pub fn download_from_url(
     use std::io::Read;
     let mut reader = response.body_mut().as_reader();
     let mut data = Vec::new();
-    reader.read_to_end(&mut data)
+    reader
+        .read_to_end(&mut data)
         .with_context(|| format!("failed reading HTTP response body from {url}"))?;
 
     std::fs::write(&dest, &data)
         .with_context(|| format!("failed saving file to {}", dest.display()))?;
 
-    let filename = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+    let filename = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_string();
     let base64_data = if include_base64 && data.len() <= 10 * 1024 * 1024 {
         use base64::Engine;
         Some(base64::engine::general_purpose::STANDARD.encode(&data))
@@ -331,7 +349,11 @@ pub async fn download_file(
 
 /// Simple MIME detection by extension.
 fn mime_guess_from_path(path: &Path) -> String {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
     match ext.as_str() {
         "ogg" | "opus" => "audio/ogg",
         "mp3" => "audio/mpeg",
@@ -346,7 +368,8 @@ fn mime_guess_from_path(path: &Path) -> String {
         "json" => "application/json",
         "txt" => "text/plain",
         _ => "application/octet-stream",
-    }.to_string()
+    }
+    .to_string()
 }
 
 #[cfg(test)]
