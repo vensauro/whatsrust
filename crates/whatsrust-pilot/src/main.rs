@@ -64,11 +64,29 @@ fn main() {
     }
 }
 
+/// Logs to stderr through a background writer (a frozen console drops lines instead of
+/// stalling ingest and triage) and, with `WHATSRUST_LOG_DIR` set, to a daily `pilot.log.<date>`.
+fn init_logging() -> Vec<tracing_appender::non_blocking::WorkerGuard> {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::Layer;
+
+    let filter = || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let mut guards = Vec::new();
+    let (console, guard) = tracing_appender::non_blocking(std::io::stderr());
+    guards.push(guard);
+    let console_layer = tracing_subscriber::fmt::layer().with_writer(console).with_filter(filter());
+    let file_layer = std::env::var("WHATSRUST_LOG_DIR").ok().filter(|d| !d.trim().is_empty()).map(|dir| {
+        let (file, guard) = tracing_appender::non_blocking(tracing_appender::rolling::daily(dir, "pilot.log"));
+        guards.push(guard);
+        tracing_subscriber::fmt::layer().with_writer(file).with_ansi(false).with_filter(filter())
+    });
+    tracing_subscriber::registry().with(console_layer).with(file_layer).init();
+    guards
+}
+
 fn real_main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
-        .with_writer(std::io::stderr)
-        .init();
+    let _log_guards = init_logging();
 
     let mut args = std::env::args().skip(1);
     let mut config_path =

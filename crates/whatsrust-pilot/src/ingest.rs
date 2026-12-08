@@ -380,7 +380,10 @@ impl Ingest {
             let client = self.client.clone();
             let mut received = 0usize;
             let resync_every = Duration::from_secs(self.cfg.current().ingest.resync_secs.max(60));
-            let mut last_sync = Instant::now();
+            // Already due: the first event after connecting (a heartbeat comes within 30s) runs a
+            // backfill, which picks up what the daemon stored between the backfill above and the
+            // moment the stream connected. Without it those messages wait for the next resync.
+            let mut last_sync = Instant::now().checked_sub(resync_every).unwrap_or_else(Instant::now);
             info!(url = %self.cfg.current().pilot.whatsrust_url, "following daemon event stream");
             let result = client.stream_events(idle, |ev| {
                 received += 1;

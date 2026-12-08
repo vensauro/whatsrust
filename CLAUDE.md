@@ -28,6 +28,8 @@ Pure Rust WhatsApp bridge. Single binary, no Node.js.
 - `crates/whatsrust-pilot/` — companion service (separate binary, own `pilot.db`): history mirror via REST/SSE (`ingest.rs`), LLM triage worker (`triage.rs`, `llm.rs`): project, rolling summary, intent, auto drafts; drafts/digest/chat lookup (`assist.rs`); WhatsApp /commands (`commands.rs`); `/ask` agent jobs: CLI adapters (`agents.rs`), queue + runner in throwaway git worktrees (`jobs.rs`); `/fix` jobs: branch worktree, tests, commit, push, `gh pr create` (`fix.rs`); web UI (`web.rs` + embedded `web/` assets, served on `pilot.bind`); settings editing from the UI saved to `pilot.toml` with `toml_edit`, comments kept (`settings.rs`); audit log page and failed-send records. Setup and usage: `crates/whatsrust-pilot/README.md`. Design: `docs/plans/2026-12-07-whatsrust-pilot-design.md`. Talks to the daemon only over HTTP, never links the bridge or wa-rs
 
 ## Running
+- `scripts/run.ps1` builds and runs the daemon and the pilot together in one console (Ctrl+C stops both); logs also go to `logs/` (`WHATSRUST_LOG_DIR`). Shared helpers in `scripts/common.ps1`.
+- `scripts/run-pilot.ps1` builds and runs the pilot (`-Restart`, `-NoBuild`, `-Config`); always rebuild after UI changes, the web assets are embedded in the binary.
 - `scripts/run-daemon.ps1` builds and runs the daemon with `.env` loaded (`-Restart`, `-NoBuild`, `-Release`). Builds with `local-whisper` when `WHISPER_MODEL_PATH` is set (`-Cuda` for GPU). The daemon itself does not read `.env`.
 
 ## Patterns
