@@ -320,6 +320,7 @@ async fn handle_request(bridge: &WhatsAppBridge, req: &HttpRequest, is_loopback:
         ("GET", "/api/groups") => handle_groups(bridge).await,
         ("GET", "/api/group-info") => handle_group_info(bridge, req).await,
         ("GET", "/api/history") => handle_history(bridge, req).await,
+        ("POST", "/api/history/fetch") => handle_history_fetch(bridge, &req.body).await,
         ("GET", "/api/search") => handle_search(bridge, req).await,
 
         // Messaging
@@ -905,6 +906,24 @@ async fn handle_history(bridge: &WhatsAppBridge, req: &HttpRequest) -> Vec<u8> {
             json_ok(json!({"messages": rows, "count": count}))
         }
         Err(e) => json_err(500, &e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct HistoryFetchReq {
+    jid: String,
+    count: Option<i32>,
+    /// Anchor on the first stored message at or after this time (unix seconds).
+    before: Option<i64>,
+}
+
+/// Ask the phone for older messages of a chat. Asynchronous: they show up in /api/history.
+async fn handle_history_fetch(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
+    let req: HistoryFetchReq = match parse_body(body) { Ok(r) => r, Err(e) => return e };
+    let count = req.count.unwrap_or(50).clamp(1, 200);
+    match bridge.request_history(&req.jid, count, req.before).await {
+        Ok(r) => json_ok(json!({"ok": true, "request": r})),
+        Err(e) => json_err(400, &format!("{e:#}")),
     }
 }
 

@@ -132,6 +132,8 @@ cookie. The UI rejects requests with a foreign
 sections, saving to `pilot.toml` with comments kept. A change is validated before it is
 written. `[pilot]` and agent `command` lines can only be changed in the file.
 
+**Fetch older messages from the phone** (top of a chat): the daemon only has what WhatsApp delivered while it ran, so gaps appear when it was off. This asks your phone for up to 50 older text messages before the oldest one shown; if the phone is online they appear within a minute or two. Click again to go further back.
+
 **Audit** lists what the pilot did on your behalf: commands it ran, agent jobs, messages
 it sent, and sends that failed. A red count on the *Audit* tab means WhatsApp messages
 failed to send in the last 24 hours.

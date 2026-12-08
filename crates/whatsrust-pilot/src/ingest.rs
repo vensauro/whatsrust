@@ -282,14 +282,30 @@ impl Ingest {
     /// can add *older* messages to the bridge after newer live ones were already stored, so
     /// "newest stored message" is not a safe stopping point.
     pub fn backfill(&mut self) -> Result<usize> {
+        let floor = now_secs() - i64::from(self.cfg.current().ingest.backfill_days) * 86_400;
+        self.pull(None, floor, MAX_BACKFILL_PAGES)
+    }
+
+    /// Import the stored history of one chat (each of `jids`, e.g. a phone JID and its `@lid`),
+    /// ignoring the backfill window: used after asking the phone for older messages.
+    pub fn import_chat(&mut self, jids: &[String], max_pages: usize) -> Result<usize> {
+        let mut stored = 0;
+        for jid in jids {
+            stored += self.pull(Some(jid), i64::MIN, max_pages)?;
+        }
+        Ok(stored)
+    }
+
+    /// Page back through `/api/history` (one chat, or all) down to `floor`.
+    fn pull(&mut self, jid: Option<&str>, floor: i64, max_pages: usize) -> Result<usize> {
         let cfg = self.cfg.current();
-        let floor = now_secs() - i64::from(cfg.ingest.backfill_days) * 86_400;
+        let chat = jid.map(|j| format!("&jid={}", crate::http::percent_encode(j))).unwrap_or_default();
         let mut before: Option<i64> = None;
         let mut stored = 0usize;
-        for _ in 0..MAX_BACKFILL_PAGES {
+        for _ in 0..max_pages {
             let path = match before {
-                Some(b) => format!("/api/history?limit={HISTORY_PAGE}&before={b}"),
-                None => format!("/api/history?limit={HISTORY_PAGE}"),
+                Some(b) => format!("/api/history?limit={HISTORY_PAGE}&before={b}{chat}"),
+                None => format!("/api/history?limit={HISTORY_PAGE}{chat}"),
             };
             let body = self.client.get_json(&path)?;
             let rows: Vec<HistoryRow> = serde_json::from_value(body.get("messages").cloned().unwrap_or(Value::Null))

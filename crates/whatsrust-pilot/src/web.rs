@@ -228,6 +228,23 @@ impl Web {
                     None => Response::error(404, format!("unknown chat {jid}")),
                 }
             }
+            ("POST", "/api/chat/fetch-older") => {
+                let body = json_body(req)?;
+                let db = self.db(&cfg)?;
+                let jid = chat_param(&db, body.get("jid").and_then(Value::as_str))?;
+                let before = db.oldest_message_ts(&jid)?;
+                let client = DaemonClient::new(&cfg.pilot.whatsrust_url, cfg.whatsrust_token())?;
+                match client.request_history(&jid, FETCH_OLDER_COUNT, before) {
+                    Ok(request) => {
+                        let mut jids = vec![jid.clone()];
+                        jids.extend(db.aliases_of(&jid)?);
+                        spawn_history_import(self.cfg.clone(), jids);
+                        info!(chat = %jid, ?before, "asked the phone for older messages");
+                        Response::ok(json!({ "ok": true, "request": request }))
+                    }
+                    Err(e) => Response::error(502, format!("{e:#}")),
+                }
+            }
             ("POST", "/api/chat/project") => {
                 let body = json_body(req)?;
                 let mut db = self.db(&cfg)?;
@@ -469,6 +486,32 @@ impl Web {
                 last_write = Instant::now();
             }
         }
+    }
+}
+
+/// Messages asked from the phone per "Fetch older" click.
+const FETCH_OLDER_COUNT: u32 = 50;
+
+/// The phone answers a history request asynchronously, if at all: re-import the chat from the
+/// daemon a few times over the next two minutes. Inserts are idempotent.
+fn spawn_history_import(cfg: ConfigHandle, jids: Vec<String>) {
+    let spawned = std::thread::Builder::new().name("history-import".into()).spawn(move || {
+        let mut total = 0;
+        for wait in [10u64, 20, 30, 60] {
+            std::thread::sleep(Duration::from_secs(wait));
+            let c = cfg.current();
+            let run = Db::open(&c.pilot.db)
+                .and_then(|db| crate::ingest::Ingest::new(cfg.clone(), db))
+                .and_then(|mut ingest| ingest.import_chat(&jids, 5));
+            match run {
+                Ok(n) => total += n,
+                Err(e) => warn!(error = %format!("{e:#}"), "importing fetched history failed"),
+            }
+        }
+        info!(chats = ?jids, stored = total, "fetched history imported");
+    });
+    if let Err(e) = spawned {
+        warn!(error = %e, "could not start the history import");
     }
 }
 

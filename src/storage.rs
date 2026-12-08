@@ -646,6 +646,42 @@ impl Store {
         .await
     }
 
+    /// The oldest stored message in any of `chat_jids` with a timestamp at or after `since`
+    /// (all of them when `since` is None). Anchor for an on-demand history request.
+    pub async fn oldest_inbound(&self, chat_jids: Vec<String>, since: Option<i64>) -> Result<Option<InboundRow>> {
+        if chat_jids.is_empty() {
+            return Ok(None);
+        }
+        let since = since.unwrap_or(i64::MIN);
+        self.run(move |c| {
+            let marks = (0..chat_jids.len()).map(|i| format!("?{}", i + 2)).collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT id, chat_jid, sender_jid, message_id, content_kind, body_text, timestamp, media_path
+                 FROM inbound_messages WHERE timestamp >= ?1 AND chat_jid IN ({marks})
+                 ORDER BY timestamp ASC, id ASC LIMIT 1"
+            );
+            let mut params_vec: Vec<&dyn rusqlite::types::ToSql> = vec![&since];
+            for j in &chat_jids {
+                params_vec.push(j);
+            }
+            c.query_row(&sql, params_vec.as_slice(), |row| {
+                Ok(InboundRow {
+                    id: row.get(0)?,
+                    chat_jid: row.get(1)?,
+                    sender_jid: row.get(2)?,
+                    message_id: row.get(3)?,
+                    content_kind: row.get(4)?,
+                    body_text: row.get(5)?,
+                    timestamp: row.get(6)?,
+                    media_path: row.get(7)?,
+                })
+            })
+            .optional()
+            .map_err(db_err)
+        })
+        .await
+    }
+
     /// Delete all inbound messages for a chat (e.g. when the chat is deleted).
     pub async fn delete_inbound_chat(&self, chat_jid: &str) -> Result<u32> {
         let jid = chat_jid.to_owned();
@@ -2232,6 +2268,28 @@ mod tests {
         let backup_path = store.perform_backup(&backup_dir, 3).unwrap();
 
         assert!(backup_path.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_oldest_inbound_picks_the_anchor() {
+        let root = unique_test_dir("oldest-inbound");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::new(&root.join("whatsapp.db")).unwrap();
+        let pn = "5511@s.whatsapp.net".to_string();
+        let lid = "99@lid".to_string();
+        store.insert_inbound(&pn, "5511", "B", "text", Some("b"), 200, None).await.unwrap();
+        store.insert_inbound(&lid, "99", "A", "text", Some("a"), 100, None).await.unwrap();
+        store.insert_inbound(&pn, "5511", "C", "text", Some("c"), 300, None).await.unwrap();
+        store.insert_inbound("other@s.whatsapp.net", "7", "Z", "text", Some("z"), 50, None).await.unwrap();
+
+        let any = store.oldest_inbound(vec![pn.clone(), lid.clone()], None).await.unwrap().unwrap();
+        assert_eq!((any.message_id.as_str(), any.chat_jid.as_str()), ("A", "99@lid"));
+        let after_gap = store.oldest_inbound(vec![pn.clone(), lid.clone()], Some(150)).await.unwrap().unwrap();
+        assert_eq!(after_gap.message_id, "B");
+        assert!(store.oldest_inbound(vec![pn.clone()], Some(301)).await.unwrap().is_none());
+        assert!(store.oldest_inbound(vec![], None).await.unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }

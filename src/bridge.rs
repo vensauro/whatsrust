@@ -1679,6 +1679,51 @@ impl WhatsAppBridge {
 
     // --- Chat management (direct client calls, not outbound queue) ---
 
+    /// Ask the primary phone for up to `count` messages of a chat older than a stored anchor
+    /// message: the oldest one at or after `before` (unix seconds), or the oldest stored one.
+    /// Anchoring right after a gap fills that gap. The phone answers asynchronously with an
+    /// on-demand history sync, imported like any history (text only); read it from
+    /// /api/history once it lands. The phone must be online.
+    pub async fn request_history(&self, jid: &str, count: i32, before: Option<i64>) -> Result<HistoryRequest> {
+        let target = parse_jid(jid)?;
+        // A 1:1 chat can be stored under its phone number and its LID: look at both.
+        let mut chats = vec![target.to_string()];
+        if target.server == "lid" {
+            if let Ok(Some(m)) = self.store.get_lid_mapping(bare_lid_user(&chats[0])).await {
+                chats.push(format!("{}@s.whatsapp.net", m.phone_number));
+            }
+        } else if target.server == "s.whatsapp.net" {
+            if let Ok(Some(m)) = self.store.get_pn_mapping(&target.user).await {
+                chats.push(format!("{}@lid", m.lid));
+            }
+        }
+        let anchor = self
+            .store
+            .oldest_inbound(chats, before)
+            .await?
+            .context("no stored message in this chat to anchor the request; it needs at least one")?;
+        let client = get_client_handle(&self.client_handle).context("not connected")?;
+        let own: Vec<String> = [client.get_pn().await, client.get_lid().await]
+            .into_iter()
+            .flatten()
+            .map(|j| j.user.clone())
+            .collect();
+        let from_me = own.iter().any(|u| *u == bare_lid_user(&anchor.sender_jid));
+        let anchor_chat = parse_jid(&anchor.chat_jid)?;
+        let request_id = client
+            .fetch_message_history(&anchor_chat, &anchor.message_id, from_me, anchor.timestamp * 1000, count)
+            .await
+            .map_err(|e| anyhow::anyhow!("history request: {e}"))?;
+        info!(chat = %anchor.chat_jid, anchor = %anchor.message_id, count, "requested on-demand history from the phone");
+        Ok(HistoryRequest {
+            request_id,
+            chat_jid: anchor.chat_jid,
+            anchor_message_id: anchor.message_id,
+            anchor_timestamp: anchor.timestamp,
+            count,
+        })
+    }
+
     /// Pin a chat to the top of the chat list.
     pub async fn pin_chat(&self, jid: &str) -> Result<()> {
         let target = parse_jid(jid)?;
@@ -2947,7 +2992,7 @@ async fn handle_event(
                         if let Some(full_conv) = lazy_clone.get_with_messages() {
                             let chat_jid = resolve_chat_jid(&full_conv.id, None, &st).await;
                             let is_group_chat = chat_jid.ends_with("@g.us");
-                            for hs_msg in full_conv.messages.iter().take(25) {
+                            for hs_msg in full_conv.messages.iter().take(HISTORY_MSGS_PER_CHAT) {
                                 let Some(ref web_msg) = hs_msg.message else { continue };
                                 let Some(ref raw_msg) = web_msg.message else { continue };
                                 let unwrapped_dsm = wacore::messages::unwrap_device_sent(raw_msg.clone());
@@ -3721,6 +3766,20 @@ async fn resolve_alternate_chat_jid(chat_jid: &str, store: &Store) -> Option<Str
 }
 
 /// Strip the `@server` suffix and any `:device` qualifier to get the bare user part.
+/// Messages imported per conversation from a history sync chunk (recent or on-demand).
+const HISTORY_MSGS_PER_CHAT: usize = 200;
+
+/// An on-demand history request sent to the phone.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HistoryRequest {
+    pub request_id: String,
+    /// The chat as the request named it (phone number or LID form).
+    pub chat_jid: String,
+    pub anchor_message_id: String,
+    pub anchor_timestamp: i64,
+    pub count: i32,
+}
+
 fn bare_lid_user(jid_str: &str) -> &str {
     let user_part = jid_str.split('@').next().unwrap_or(jid_str);
     user_part.split(':').next().unwrap_or(user_part)

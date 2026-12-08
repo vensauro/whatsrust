@@ -15,7 +15,7 @@ Pure Rust WhatsApp bridge. Single binary, no Node.js.
 - `src/transcribe.rs` — Whisper audio transcription: single-worker FIFO queue (strictly 1 at a time), OpenAI API + local CLI backends, ffmpeg conversion
 - `src/outbound.rs` — typed outbound ops (17 OpKinds), payload structs, execute_job() builds wa::Message + uploads media
 - `src/bridge_events.rs` — broadcast event bus: BridgeEvent, OutboundStatusEvent, OutboundJobState, DeliveryStatus
-- `src/api.rs` — REST API server (58 endpoints) + SSE streaming + CLI HTTP client
+- `src/api.rs` — REST API server (59 endpoints) + SSE streaming + CLI HTTP client; `POST /api/history/fetch` asks the phone for older messages of a chat (on-demand history sync, anchored on a stored message; results land in `/api/history`)
 - `src/mcp.rs` — MCP server (33 tools, JSON-RPC over stdio, proxies to HTTP daemon)
 - `src/storage.rs` — rusqlite Signal Protocol store + typed outbound queue + inbound history (media_path) + search + WhatsApp/local labels
 - `src/polls.rs` — poll crypto (HKDF-SHA256 + AES-256-GCM)
@@ -39,6 +39,7 @@ Pure Rust WhatsApp bridge. Single binary, no Node.js.
 - Token-bucket rate limiter (burst + sustained rate) for anti-ban pacing
 - Chat management ops (pin, mute, archive, mark-read, delete, star) use direct client calls, not the outbound queue
 - Status/story sending (text, image, video, revoke) goes through the outbound queue like regular messages
+- History sync is skipped except recent and on-demand chunks; their conversations arrive as `JoinedGroup` events and up to `HISTORY_MSGS_PER_CHAT` text messages each are stored in `inbound_messages`
 
 ## whatsrust-pilot
 - AI features (summaries, project tagging, drafts, coding-agent jobs) live in `crates/whatsrust-pilot`, NOT in the bridge. Keep the bridge a plain WhatsApp bridge so it stays easy to sync with upstream.

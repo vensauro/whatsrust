@@ -1088,6 +1088,20 @@ impl Db {
             .unwrap_or_else(|| jid.to_string()))
     }
 
+    /// The `@lid` JIDs known to be `canonical`.
+    pub fn aliases_of(&self, canonical: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT alias FROM jid_aliases WHERE canonical = ?1 ORDER BY alias")?;
+        let rows = stmt.query_map(params![canonical], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Timestamp of the oldest stored message of a chat.
+    pub fn oldest_message_ts(&self, chat_jid: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row("SELECT MIN(timestamp) FROM messages WHERE chat_jid = ?1", params![chat_jid], |r| r.get(0))?)
+    }
+
     /// Learn that `alias` (an `@lid` JID) is the same user as `canonical` (a phone JID) and
     /// merge everything stored under the alias into the canonical JID. Returns `true` when
     /// the alias is new.

@@ -258,3 +258,5 @@ fieldset.sub legend { font-size: 12px; color: var(--muted); padding: 0 4px; }
 .badge.audit-agent { color: var(--violet); }
 .badge.audit-command { color: var(--info); }
 .badge.audit-send { color: var(--accent); }
+
+.fetch-older { text-align: center; padding: 6px 0 10px; }

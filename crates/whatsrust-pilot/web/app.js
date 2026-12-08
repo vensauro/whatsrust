@@ -221,7 +221,7 @@ function renderChat(data, scrollTop) {
     { class: "messages" },
     data.messages.length === 100
       ? h("button", { class: "link small older", onclick: () => loadOlder(c.jid) }, "Load older messages")
-      : null,
+      : fetchOlderBox(c.jid),
     data.messages.map(messageEl),
   );
 
@@ -276,6 +276,39 @@ function openItem(i) {
   );
 }
 
+// Ask the phone (through the daemon) for messages older than the oldest one shown.
+function fetchOlderBox(jid) {
+  const f = state.fetchOlder && state.fetchOlder.jid === jid ? state.fetchOlder : null;
+  return h(
+    "div",
+    { class: "fetch-older muted small" },
+    h(
+      "button",
+      {
+        class: "link small",
+        disabled: !!(f && f.busy),
+        title: "WhatsApp only gives this app the messages it received while running. This asks your phone for up to 50 older text messages of this chat.",
+        onclick: () => fetchOlder(jid),
+      },
+      f && f.busy ? "Asking your phone…" : "Fetch older messages from the phone",
+    ),
+    f && f.error ? h("div", { class: "error" }, f.error) : null,
+    f && f.asked ? h("div", {}, `Asked at ${fmtTime(f.asked)}. If your phone is online, the messages appear here within a minute or two; text only.`) : null,
+  );
+}
+
+async function fetchOlder(jid) {
+  state.fetchOlder = { jid, busy: true };
+  loadChat(jid, { keepScroll: true });
+  try {
+    await api("/api/chat/fetch-older", { jid });
+    state.fetchOlder = { jid, asked: Math.floor(Date.now() / 1000) };
+  } catch (e) {
+    state.fetchOlder = { jid, error: e.message };
+  }
+  loadChat(jid, { keepScroll: true });
+}
+
 async function loadOlder(jid) {
   const first = state.chat && state.chat.messages[0];
   if (!first) return;
@@ -288,7 +321,7 @@ async function loadOlder(jid) {
   box.prepend(
     data.messages.length === 100
       ? h("button", { class: "link small older", onclick: () => loadOlder(jid) }, "Load older messages")
-      : "",
+      : fetchOlderBox(jid),
     ...data.messages.map(messageEl),
   );
   box.scrollTop = box.scrollHeight - prevHeight;

@@ -91,6 +91,14 @@ impl DaemonClient {
         serde_json::from_slice(resp).with_context(|| format!("POST {path}: response is not JSON"))
     }
 
+    /// Ask the daemon to request up to `count` older messages of `jid` from the phone, anchored
+    /// on the first stored message at or after `before`. The answer arrives later in /api/history.
+    pub fn request_history(&self, jid: &str, count: u32, before: Option<i64>) -> Result<serde_json::Value> {
+        let v =
+            self.post_json("/api/history/fetch", &serde_json::json!({ "jid": jid, "count": count, "before": before }))?;
+        Ok(v.get("request").cloned().unwrap_or(v))
+    }
+
     /// Send a text message and wait for WhatsApp to accept it. Returns the message id.
     pub fn send_text(&self, jid: &str, text: &str) -> Result<String> {
         let v = self.post_json("/api/send?sync=true", &serde_json::json!({ "jid": jid, "text": text }))?;
@@ -196,9 +204,28 @@ impl SseParser {
     }
 }
 
+/// Percent-encode a query-string value (everything but unreserved characters).
+pub fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn percent_encode_escapes_jids() {
+        assert_eq!(percent_encode("5511@s.whatsapp.net"), "5511%40s.whatsapp.net");
+        assert_eq!(percent_encode("a b&c"), "a%20b%26c");
+    }
 
     #[test]
     fn parses_base_url() {
