@@ -29,10 +29,9 @@ fs2 = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 parking_lot = "0.12"
 png = "0.17"
-prost = "0.14"
 qrcode = "0.14"
 rand = "0.8"
-rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+rusqlite = { version = "0.43", features = ["bundled", "backup"] }
 sha2 = "0.10"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
@@ -43,16 +42,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 ureq = "3"
 
-# whatsapp-rust — 199-biotechnologies fork, rev-pinned
-# We skip the default sqlite-storage feature to avoid Diesel/libsqlite3-sys conflicts.
-# Our own rusqlite backend (src/storage.rs) replaces it.
-# For local dev, .cargo/config.toml patches these to ../whatsapp-rust path deps.
-whatsapp-rust = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = "9fb13a7bb1f91c3e32eccc517db2566068f15f33", default-features = false, features = ["tokio-runtime", "tokio-transport", "ureq-client", "moka-cache", "simd", "signal", "tokio-native"] }
-wacore = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = "9fb13a7bb1f91c3e32eccc517db2566068f15f33" }
-wacore-binary = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = "9fb13a7bb1f91c3e32eccc517db2566068f15f33" }
-waproto = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = "9fb13a7bb1f91c3e32eccc517db2566068f15f33" }
-whatsapp-rust-tokio-transport = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = "9fb13a7bb1f91c3e32eccc517db2566068f15f33" }
-whatsapp-rust-ureq-http-client = { git = "https://github.com/199-biotechnologies/whatsapp-rust", rev = "9fb13a7bb1f91c3e32eccc517db2566068f15f33" }
+# whatsapp-rust: upstream oxidezap/whatsapp-rust, rev-pinned. Default features:
+# SQLite storage for the Signal/device state (its own DB file, see
+# storage::signal_db_path), Tokio WebSocket transport, ureq and Tokio.
+# wacore, wacore-binary and waproto come from the same repository and rev.
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "8326f82e74699c84f927f8a7d5f7388881832b21" }
+wacore = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "8326f82e74699c84f927f8a7d5f7388881832b21" }
+wacore-binary = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "8326f82e74699c84f927f8a7d5f7388881832b21" }
+waproto = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "8326f82e74699c84f927f8a7d5f7388881832b21" }
 
 # Local Whisper (whisper.cpp in-process). Optional: needs cmake and libclang to build.
 whisper-rs = { version = "0.16.0", optional = true }
