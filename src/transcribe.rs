@@ -33,6 +33,17 @@ pub struct TranscriptionOptions {
     pub temperature: Option<f32>,
 }
 
+impl TranscriptionOptions {
+    /// Fill what the caller left out from the environment: `WHISPER_LANGUAGE` for the language.
+    /// Applied to every job, whether it came from auto-transcription, the API, the CLI or MCP.
+    pub fn with_env_defaults(mut self) -> Self {
+        if self.language.as_deref().map_or(true, |l| l.trim().is_empty()) {
+            self.language = std::env::var("WHISPER_LANGUAGE").ok().filter(|l| !l.trim().is_empty());
+        }
+        self
+    }
+}
+
 /// Transcription result payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscriptionResult {
@@ -207,6 +218,7 @@ impl TranscriptionQueue {
         options: TranscriptionOptions,
         response_tx: Option<oneshot::Sender<std::result::Result<TranscriptionResult, String>>>,
     ) -> Result<String> {
+        let options = options.with_env_defaults();
         let job_id = generate_job_id();
         let now = chrono::Utc::now().timestamp();
         let position = self.queue_counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -311,10 +323,7 @@ pub fn auto_transcribe_enabled() -> bool {
 
 /// Options for automatic transcription: language from `WHISPER_LANGUAGE`, if set.
 fn auto_options() -> TranscriptionOptions {
-    TranscriptionOptions {
-        language: std::env::var("WHISPER_LANGUAGE").ok().filter(|l| !l.trim().is_empty()),
-        ..Default::default()
-    }
+    TranscriptionOptions::default().with_env_defaults()
 }
 
 /// Transcribe one stored audio message through the queue, save the transcript in the history
@@ -550,10 +559,10 @@ mod local {
         params.set_print_timestamps(false);
         let threads = std::thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(4);
         params.set_n_threads(threads.clamp(1, 8));
-        let lang = options.language.as_deref().map(normalize_language);
-        if let Some(l) = lang.as_deref().filter(|l| *l != "auto") {
-            params.set_language(Some(l));
-        }
+        // whisper.cpp assumes English when no language is set (and then translates other
+        // languages): without one, ask it to detect the language instead.
+        let lang = options.language.as_deref().map(normalize_language).unwrap_or_else(|| "auto".into());
+        params.set_language(Some(&lang));
         if let Some(p) = options.prompt.as_deref() {
             params.set_initial_prompt(p);
         }
@@ -904,6 +913,12 @@ mod tests {
         let overview = queue.overview();
         assert_eq!(overview.queue_depth, 0);
         assert!(!overview.is_processing);
+    }
+
+    #[test]
+    fn test_explicit_language_beats_env_default() {
+        let o = TranscriptionOptions { language: Some("en".into()), ..Default::default() }.with_env_defaults();
+        assert_eq!(o.language.as_deref(), Some("en"));
     }
 
     #[test]
