@@ -2,11 +2,15 @@
 //!
 //! Lean replacement for the Baileys (Node.js) sidecar.
 //! Uses whatsapp-rust (wa-rs) for the WhatsApp Web protocol
-//! and our own rusqlite backend for Signal Protocol storage.
+//! and its SQLite storage backend for the Signal Protocol state.
 //!
 //! Two modes:
 //!   whatsrust              — daemon mode (bridge + REPL + API server)
 //!   whatsrust <command>    — CLI mode (sends HTTP to running daemon, prints JSON)
+
+// The whatsapp-rust client futures are deep; the Send check on the API handlers
+// needs more than the default recursion limit (upstream uses the same value).
+#![recursion_limit = "512"]
 
 mod api;
 mod bridge;

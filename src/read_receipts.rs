@@ -162,7 +162,7 @@ async fn send_receipt(
     };
     let group_sender = participant.and_then(|p| wacore_binary::jid::Jid::from_str(p).ok());
     if let Err(e) = client
-        .mark_as_read(&chat, group_sender.as_ref(), msg_ids)
+        .mark_as_read(&chat, group_sender.as_ref(), &msg_ids.iter().map(String::as_str).collect::<Vec<_>>())
         .await
     {
         warn!(error = %e, chat = chat_jid, "failed to send batched read receipt");

@@ -1,3 +1,7 @@
+// The whatsapp-rust client futures are deep; the Send check on the API handlers
+// needs more than the default recursion limit (upstream uses the same value).
+#![recursion_limit = "512"]
+
 pub mod api;
 pub mod bridge;
 pub mod bridge_events;

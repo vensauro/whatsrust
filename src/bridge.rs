@@ -1,4 +1,4 @@
-//! WhatsApp bridge — connects to WhatsApp Web via whatsapp-rust (wa-rs).
+//! WhatsApp bridge — connects to WhatsApp Web via upstream whatsapp-rust (wa-rs).
 //!
 //! Adapted from ZeroClaw's whatsapp_web.rs but leaner:
 //!   - Channel-based architecture (mpsc inbound/outbound)
@@ -24,17 +24,17 @@ use tokio::sync::{mpsc, watch, Mutex as TokioMutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use wacore::store::traits::ProtocolStore;
+use waproto::prelude::ProtoMessage;
 use wacore_binary::jid::Jid;
 use waproto::whatsapp as wa;
 
 use whatsapp_rust::bot::Bot;
 use whatsapp_rust::types::events::Event;
 use whatsapp_rust::Client;
-use whatsapp_rust_tokio_transport::TokioWebSocketTransportFactory;
-use whatsapp_rust::download::Downloadable;
+
+use whatsapp_rust::download::{DownloadLimits, Downloadable};
 use whatsapp_rust::pair_code::PairCodeOptions;
-use whatsapp_rust_ureq_http_client::UreqHttpClient;
+
 
 use crate::storage::Store;
 
@@ -949,42 +949,40 @@ impl WhatsAppBridge {
         }
         let jid = parse_jid(group_jid)?;
         let client = get_client_handle(&self.client_handle).context("not connected")?;
-        let metadata = client.groups().get_metadata(&jid).await?;
-        let info = GroupInfo {
-            jid: metadata.id.to_string(),
-            subject: metadata.subject,
-            participants: metadata
-                .participants
-                .into_iter()
-                .map(|p| GroupParticipantInfo {
-                    jid: p.jid.to_string(),
-                    phone: p.phone_number.map(|pn| pn.to_string()),
-                    is_admin: p.is_admin,
-                })
-                .collect(),
-        };
+        let mut metadata = client.groups().fetch_metadata(&jid).await?;
+        // Fill in participant phone numbers the server left out (LID-addressed groups).
+        client.groups().resolve_participant_addresses(&mut metadata).await;
+        let info = group_info_from_metadata(metadata);
         self.group_cache.lock().insert(group_jid.to_string(), info.clone());
         Ok(info)
     }
 
     /// Get all groups this device is a member of (cached, 5min TTL).
     pub async fn get_joined_groups(&self) -> Result<Vec<GroupInfo>> {
+        use whatsapp_rust::features::GroupMetadataResult;
         let client = get_client_handle(&self.client_handle).context("not connected")?;
-        let groups = client.groups().get_participating().await?;
-        let result: Vec<GroupInfo> = groups
-            .into_values()
-            .map(|g| GroupInfo {
-                jid: g.id.to_string(),
-                subject: g.subject,
-                participants: g
-                    .participants
-                    .into_iter()
-                    .map(|p| GroupParticipantInfo {
-                        jid: p.jid.to_string(),
-                        phone: p.phone_number.map(|pn| pn.to_string()),
-                        is_admin: p.is_admin,
-                    })
-                    .collect(),
+        let overviews = client.groups().list_participating().await?;
+        let jids: Vec<Jid> = overviews.iter().map(|o| o.id.clone()).collect();
+        let mut by_jid: HashMap<String, GroupInfo> = HashMap::new();
+        for chunk in jids.chunks(500) {
+            for res in client.groups().fetch_metadata_batch(chunk).await? {
+                if let GroupMetadataResult::Found(mut metadata) = res {
+                    client.groups().resolve_participant_addresses(&mut metadata).await;
+                    let info = group_info_from_metadata(*metadata);
+                    by_jid.insert(info.jid.clone(), info);
+                }
+            }
+        }
+        // Groups the batch could not return in full keep their overview (no participants).
+        let result: Vec<GroupInfo> = overviews
+            .into_iter()
+            .map(|o| {
+                let jid = o.id.to_string();
+                by_jid.remove(&jid).unwrap_or(GroupInfo {
+                    jid,
+                    subject: o.subject.unwrap_or_default(),
+                    participants: Vec::new(),
+                })
             })
             .collect();
         // Populate individual group cache entries
@@ -1009,7 +1007,7 @@ impl WhatsAppBridge {
             .collect::<Result<Vec<_>>>()?;
         let opts = GroupCreateOptions::new(name).with_participants(participant_opts);
         let result = client.groups().create_group(opts).await?;
-        Ok(result.gid.to_string())
+        Ok(result.metadata.id.to_string())
     }
 
     /// Set the subject (title) of a group.
@@ -1054,7 +1052,7 @@ impl WhatsAppBridge {
             .map(|d| GroupDescription::new(d.to_string()))
             .transpose()
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        client.groups().set_description(&jid, desc, None).await?;
+        client.groups().set_description(&jid, desc, whatsapp_rust::features::PreviousDescription::Resolve).await?;
         self.group_cache.lock().invalidate(group_jid);
         Ok(())
     }
@@ -1293,48 +1291,48 @@ impl WhatsAppBridge {
         let client = self.client_handle.lock().clone()
             .context("bridge client is not connected")?;
 
-        if let Some(ref img) = msg.image_message {
+        if let Some(img) = msg.image_message.as_option() {
             let mime = img.mimetype.clone().unwrap_or_else(|| "image/jpeg".to_string());
-            let data = client.download(img.as_ref() as &dyn Downloadable).await
+            let data = client.download(img as &dyn Downloadable, DownloadLimits::default()).await
                 .map_err(|e| anyhow::anyhow!("failed to download image: {e}"))?;
             let ext = crate::download::extension_for_mime(&mime).unwrap_or("jpg");
             return Ok((data, mime, format!("{msg_id}.{ext}")));
         }
-        if let Some(vid) = msg.video_message.as_deref().or(msg.ptv_message.as_deref()) {
+        if let Some(vid) = msg.video_message.as_option().or(msg.ptv_message.as_option()) {
             let mime = vid.mimetype.clone().unwrap_or_else(|| "video/mp4".to_string());
-            let data = client.download(vid as &dyn Downloadable).await
+            let data = client.download(vid as &dyn Downloadable, DownloadLimits::default()).await
                 .map_err(|e| anyhow::anyhow!("failed to download video: {e}"))?;
             let ext = crate::download::extension_for_mime(&mime).unwrap_or("mp4");
             return Ok((data, mime, format!("{msg_id}.{ext}")));
         }
-        if let Some(ref aud) = msg.audio_message {
+        if let Some(aud) = msg.audio_message.as_option() {
             let mime = aud.mimetype.clone().unwrap_or_else(|| "audio/ogg".to_string());
-            let data = client.download(aud.as_ref() as &dyn Downloadable).await
+            let data = client.download(aud as &dyn Downloadable, DownloadLimits::default()).await
                 .map_err(|e| anyhow::anyhow!("failed to download audio: {e}"))?;
             let ext = crate::download::extension_for_mime(&mime).unwrap_or("ogg");
             return Ok((data, mime, format!("{msg_id}.{ext}")));
         }
-        if let Some(ref doc) = msg.document_message {
+        if let Some(doc) = msg.document_message.as_option() {
             let mime = doc.mimetype.clone().unwrap_or_else(|| "application/octet-stream".to_string());
             let filename = doc.file_name.clone().unwrap_or_else(|| format!("{msg_id}.bin"));
-            let data = client.download(doc.as_ref() as &dyn Downloadable).await
+            let data = client.download(doc as &dyn Downloadable, DownloadLimits::default()).await
                 .map_err(|e| anyhow::anyhow!("failed to download document: {e}"))?;
             return Ok((data, mime, filename));
         }
-        if let Some(ref dwc) = msg.document_with_caption_message {
-            if let Some(ref inner) = dwc.message {
-                if let Some(ref doc) = inner.document_message {
+        if let Some(dwc) = msg.document_with_caption_message.as_option() {
+            if let Some(inner) = dwc.message.as_option() {
+                if let Some(doc) = inner.document_message.as_option() {
                     let mime = doc.mimetype.clone().unwrap_or_else(|| "application/octet-stream".to_string());
                     let filename = doc.file_name.clone().unwrap_or_else(|| format!("{msg_id}.bin"));
-                    let data = client.download(doc.as_ref() as &dyn Downloadable).await
+                    let data = client.download(doc as &dyn Downloadable, DownloadLimits::default()).await
                         .map_err(|e| anyhow::anyhow!("failed to download document: {e}"))?;
                     return Ok((data, mime, filename));
                 }
             }
         }
-        if let Some(ref stk) = msg.sticker_message {
+        if let Some(stk) = msg.sticker_message.as_option() {
             let mime = stk.mimetype.clone().unwrap_or_else(|| "image/webp".to_string());
-            let data = client.download(stk.as_ref() as &dyn Downloadable).await
+            let data = client.download(stk as &dyn Downloadable, DownloadLimits::default()).await
                 .map_err(|e| anyhow::anyhow!("failed to download sticker: {e}"))?;
             let ext = crate::download::extension_for_mime(&mime).unwrap_or("webp");
             return Ok((data, mime, format!("{msg_id}.{ext}")));
@@ -1764,7 +1762,7 @@ impl WhatsAppBridge {
         let client = get_client_handle(&self.client_handle).context("not connected")?;
         client
             .chat_actions()
-            .delete_message_for_me(&target, participant.as_ref(), message_id, from_me, true, None)
+            .delete_message_for_me(&message_ref(&target, message_id, participant.as_ref(), from_me)?, true, None)
             .await
             .map_err(|e| anyhow::anyhow!("delete_message_for_me: {e}"))
     }
@@ -1782,7 +1780,7 @@ impl WhatsAppBridge {
         let client = get_client_handle(&self.client_handle).context("not connected")?;
         client
             .chat_actions()
-            .star_message(&target, participant.as_ref(), message_id, from_me)
+            .star_message(&message_ref(&target, message_id, participant.as_ref(), from_me)?)
             .await
             .map_err(|e| anyhow::anyhow!("star_message: {e}"))
     }
@@ -1800,7 +1798,7 @@ impl WhatsAppBridge {
         let client = get_client_handle(&self.client_handle).context("not connected")?;
         client
             .chat_actions()
-            .unstar_message(&target, participant.as_ref(), message_id, from_me)
+            .unstar_message(&message_ref(&target, message_id, participant.as_ref(), from_me)?)
             .await
             .map_err(|e| anyhow::anyhow!("unstar_message: {e}"))
     }
@@ -1859,7 +1857,7 @@ impl WhatsAppBridge {
         let original = original.context("message not in cache (only recent messages are cached)")?;
 
         // Serialize protobuf to bytes for durable storage
-        let proto_bytes = prost::Message::encode_to_vec(&*original);
+        let proto_bytes = original.encode_to_vec();
         let payload = serde_json::to_string(&crate::outbound::ForwardPayload {
             original_msg_id: msg_id.to_string(),
         })?;
@@ -1895,7 +1893,7 @@ impl WhatsAppBridge {
         // Look up the original message from cache for quote header display
         let quoted_blob = {
             let cache = self.msg_cache.lock();
-            cache.get(reply_to_id).map(|m| prost::Message::encode_to_vec(m.as_ref()))
+            cache.get(reply_to_id).map(|m| m.encode_to_vec())
         };
         let has_quoted = quoted_blob.is_some();
         let payload = serde_json::to_string(&crate::outbound::ReplyPayload {
@@ -2238,6 +2236,8 @@ async fn run_bot_session(
     set_client_handle(client_handle, None);
     let stop_reconnect = Arc::new(AtomicBool::new(false));
     let stream_replaced = Arc::new(AtomicBool::new(false));
+    let logged_out = Arc::new(AtomicBool::new(false));
+    let logged_out_for_events = logged_out.clone();
 
     // Clone store for LID resolution in event handler
     let store_for_events = store.clone();
@@ -2265,11 +2265,16 @@ async fn run_bot_session(
     let prev_qr_lines = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     // Build the Bot
+    // Signal/device state lives in upstream whatsapp-rust's own SQLite store.
+    let signal_store = store.open_signal().await.context("failed to open the Signal store")?;
+    debug!(path = %store.signal_path().display(), "Signal store open");
+    // Transport (Tokio WebSocket), HTTP client (ureq) and runtime (Tokio) are the
+    // defaults of the enabled cargo features.
     let mut builder = Bot::builder()
-        .with_backend(Arc::new(store.clone()))
-        .with_transport_factory(TokioWebSocketTransportFactory::new())
-        .with_http_client(UreqHttpClient::new())
-        .with_runtime(whatsapp_rust::TokioRuntime)
+        .with_backend(signal_store)
+        // One task per event, like before: never drop an event when a burst
+        // (offline sync) outpaces the handlers.
+        .with_event_delivery(whatsapp_rust::EventDelivery::ConcurrentUnbounded)
         .on_event(move |event, client| {
             let ch = ch.clone();
             let itx = itx.clone();
@@ -2290,23 +2295,22 @@ async fn run_bot_session(
             let spres = sub_pres_for_events.clone();
             let etx = event_tx_for_events.clone();
             let gc = gc_for_events.clone();
+            let lo = logged_out_for_events.clone();
             async move {
-                handle_event(event, client, &ch, &itx, &stx, &qtx, &store, &sr, &srr, auto_mark_read, &allowed, &dedup, &bid, &dl_sem, &rr, &ptx, &pql, &met, &mc, &spres, &etx, &gc)
+                handle_event(event, client, &ch, &itx, &stx, &qtx, &store, &sr, &srr, &lo, auto_mark_read, &allowed, &dedup, &bid, &dl_sem, &rr, &ptx, &pql, &met, &mc, &spres, &etx, &gc)
                     .await;
             }
         });
 
-    // Skip history sync to avoid the "deaf client" bug (Issue #125)
+    // Skip the big history sync chunks (initial bootstrap, full, push names) but keep
+    // RECENT and ON_DEMAND ones, which feed the history table.
     if config.skip_history_sync {
-        builder = builder.skip_history_sync();
+        builder = builder.with_history_sync_admission(RecentHistoryOnly);
     }
 
     // Set device name shown in WhatsApp's "Linked Devices" list
-    builder = builder.with_device_props(
-        Some(config.device_name.clone()),
-        None,
-        None,
-    );
+    builder = builder
+        .with_device_props(wacore::store::DevicePropsOverride::new().with_os(config.device_name.clone()));
 
     if let Some(ref phone) = config.pair_phone {
         let normalized = normalize_phone(phone);
@@ -2317,28 +2321,22 @@ async fn run_bot_session(
         });
     }
 
-    let mut bot = builder
+    let bot = builder
         .build()
         .await
         .context("failed to build WhatsApp bot")?;
-    let bot_task = bot.run().await.context("failed to start WhatsApp bot")?;
+    let bot_task = bot.run();
 
     // Run bot + outbound handler + cancellation in parallel
-    tokio::select! {
-        result = bot_task => {
-            match result {
-                Ok(()) => {
-                    if stream_replaced.load(Ordering::Relaxed) {
-                        Ok(SessionAction::StreamReplaced)
-                    } else if stop_reconnect.load(Ordering::Relaxed) {
-                        Ok(SessionAction::Stop)
-                    } else {
-                        Ok(SessionAction::Retry)
-                    }
-                }
-                Err(e) => {
-                    Err(anyhow::anyhow!("WhatsApp bot task join error: {e}"))
-                }
+    let action = tokio::select! {
+        reason = bot_task => {
+            info!(?reason, "WhatsApp client stopped");
+            if stream_replaced.load(Ordering::Relaxed) {
+                Ok(SessionAction::StreamReplaced)
+            } else if stop_reconnect.load(Ordering::Relaxed) {
+                Ok(SessionAction::Stop)
+            } else {
+                Ok(SessionAction::Retry)
             }
         }
         _ = handle_outbound(&client_handle, cancel, store, config.max_outbound_retries, metrics, send_pacer, outbound_notify, event_tx) => {
@@ -2386,7 +2384,7 @@ async fn run_bot_session(
                         info!(count = sent, "drained outbound jobs during shutdown");
                     }
 
-                    client.disconnect().await;
+                    let _ = client.shutdown().await;
                 }
             })
             .await;
@@ -2394,14 +2392,24 @@ async fn run_bot_session(
             if drain_result.is_err() {
                 warn!(timeout_secs = config.drain_timeout_secs, "shutdown drain timed out");
                 if let Some(client) = get_client_handle(&client_handle) {
-                    client.disconnect().await;
+                    let _ = client.shutdown().await;
                 }
             }
 
             info!("graceful shutdown complete");
             Ok(SessionAction::Stop)
         }
+    };
+
+    // After a logout the paired device is gone: forget its keys now that the
+    // client has stopped, so the next session pairs again (QR code).
+    if logged_out.load(Ordering::Relaxed) {
+        match store.clear_device().await {
+            Ok(()) => info!("cleared device credentials after logout; the next session shows a QR code"),
+            Err(e) => error!(error = %e, "failed to clear device credentials after logout"),
+        }
     }
+    action
 }
 
 // ---------------------------------------------------------------------------
@@ -2410,7 +2418,7 @@ async fn run_bot_session(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_event(
-    event: Event,
+    event: Arc<Event>,
     client: Arc<Client>,
     client_handle: &Arc<ParkingMutex<Option<Arc<Client>>>>,
     inbound_tx: &mpsc::Sender<WhatsAppInbound>,
@@ -2419,6 +2427,7 @@ async fn handle_event(
     store: &Store,
     stop_reconnect: &Arc<AtomicBool>,
     stream_replaced: &Arc<AtomicBool>,
+    logged_out: &Arc<AtomicBool>,
     auto_mark_read: bool,
     allowed_numbers: &[String],
     dedup: &Arc<AtomicDedupCache>,
@@ -2433,13 +2442,14 @@ async fn handle_event(
     event_tx: &tokio::sync::broadcast::Sender<Arc<crate::bridge_events::BridgeEvent>>,
     group_cache: &GroupCacheHandle,
 ) {
-    match event {
-        Event::PairingQrCode { code, .. } => {
+    match &*event {
+        Event::PairingQrCode(qr) => {
+            let code = &qr.code;
             // Publish raw QR data for agent integrations
-            let _ = qr_tx.send(Some(code.clone()));
+            let _ = qr_tx.send(Some(code.to_string()));
 
             // Render compact QR in terminal + save PNG/HTML for programmatic access
-            if let Some(qr) = crate::qr::QrRender::new(&code) {
+            if let Some(qr) = crate::qr::QrRender::new(code) {
                 // If a previous QR was printed, move cursor up to overwrite it in-place.
                 // +2 for the "open QR image" and "scan the QR code" lines below the QR.
                 let prev = prev_qr_lines.load(std::sync::atomic::Ordering::Relaxed);
@@ -2468,7 +2478,8 @@ async fn handle_event(
             info!("scan the QR code above with WhatsApp on your phone");
             let _ = state_tx.send(BridgeState::Pairing);
         }
-        Event::PairingCode { code, .. } => {
+        Event::PairingCode(pc) => {
+            let code = &pc.code;
             info!(code = %code, "enter this pair code on your phone");
             let _ = qr_tx.send(None); // clear any previous QR
             let _ = state_tx.send(BridgeState::Pairing);
@@ -2510,18 +2521,22 @@ async fn handle_event(
                 });
             }
         }
-        Event::Message(msg, info) => {
+        Event::Messages(batch) => {
+            for inbound_msg in batch.messages.iter() {
+            let msg: &wa::Message = &inbound_msg.message;
+            let info = &*inbound_msg.info;
+            let msg_id = info.id.to_string();
             // Skip noise JIDs: status broadcasts, newsletter channels, server messages
             let chat_str = info.source.chat.to_string();
             if should_ignore_jid(&chat_str) {
                 info!(chat = %chat_str, "ignoring message from filtered JID");
-                return;
+                continue;
             }
 
             // Atomic dedup: try_admit returns true if this caller won the race.
-            if !dedup.try_admit(&info.id) {
+            if !dedup.try_admit(&msg_id) {
                 info!(id = %info.id, "duplicate message, skipping");
-                return;
+                continue;
             }
 
             let sender_alt = info.source.sender_alt.as_ref();
@@ -2553,45 +2568,45 @@ async fn handle_event(
                     chat_jid.strip_suffix("@s.whatsapp.net").is_some_and(|pn| pn == n)
                 })
             {
-                dedup.mark_done(&info.id);
+                dedup.mark_done(&msg_id);
                 info!(sender = %sender, raw = %sender_raw, chat = %chat_jid, "message from non-allowed sender, skipping");
-                return;
+                continue;
             }
 
             let inbound_sequence = metrics.next_inbound_sequence();
 
             // Unwrap wrappers before extracting metadata so reply-to and flags
             // are found on wrapped ephemeral/view-once content too.
-            let inner_msg = unwrap_to_inner(&msg);
+            let inner_msg = unwrap_to_inner(msg);
             let reply_to = extract_reply_to(inner_msg);
             let mut ctx_meta = extract_context_meta(inner_msg);
 
             // Detect view-once *before* extract_content recurses into the wrapper
-            if msg.view_once_message.is_some() || msg.view_once_message_v2.is_some() {
+            if msg.view_once_message.is_set() || msg.view_once_message_v2.is_set() {
                 ctx_meta.flags.is_view_once = true;
             }
 
             // Cache the raw message for forward_message lookup (LRU eviction)
             {
                 let mut cache = msg_cache.lock();
-                cache.insert(info.id.clone(), Box::new((*msg).clone()));
+                cache.insert(msg_id.clone(), Box::new(msg.clone()));
             }
 
             // Try to extract content (with media size guard + download semaphore)
-            let result = extract_content(&msg, &client, dl_semaphore, store, Some(&sender_raw)).await;
+            let result = extract_content(msg, &client, dl_semaphore, store, Some(&sender_raw)).await;
 
             match result {
                 ExtractResult::Content(content) => {
                     // Store poll enc_key so we can decrypt future votes
                     if matches!(content, InboundContent::PollCreated { .. }) {
-                        let v4_inner = msg.poll_creation_message_v4.as_deref()
-                            .and_then(|fp| fp.message.as_deref())
-                            .and_then(|m| m.poll_creation_message.as_deref());
-                        let poll = msg.poll_creation_message.as_deref()
-                            .or(msg.poll_creation_message_v2.as_deref())
-                            .or(msg.poll_creation_message_v3.as_deref())
+                        let v4_inner = msg.poll_creation_message_v4.as_option()
+                            .and_then(|fp| fp.message.as_option())
+                            .and_then(|m| m.poll_creation_message.as_option());
+                        let poll = msg.poll_creation_message.as_option()
+                            .or(msg.poll_creation_message_v2.as_option())
+                            .or(msg.poll_creation_message_v3.as_option())
                             .or(v4_inner)
-                            .or(msg.poll_creation_message_v5.as_deref());
+                            .or(msg.poll_creation_message_v5.as_option());
                         if let Some(pc) = poll {
                             if let Some(ref enc_key) = pc.enc_key {
                                 let options: Vec<String> = pc.options.iter()
@@ -2599,7 +2614,7 @@ async fn handle_event(
                                     .collect();
                                 if let Err(e) = store.store_poll_key(
                                     &chat_jid,
-                                    &info.id,
+                                    &msg_id,
                                     enc_key,
                                     &options,
                                 ).await {
@@ -2613,12 +2628,12 @@ async fn handle_event(
                         sequence: inbound_sequence,
                         bridge_id: bridge_id.to_string(),
                         jid: chat_jid.clone(),
-                        id: info.id.clone(),
+                        id: msg_id.clone(),
                         content,
                         sender,
                         sender_raw,
-                        push_name: info.push_name.clone(),
-                        timestamp: info.timestamp.timestamp(),
+                        push_name: info.push_name.to_string(),
+                        timestamp: info.timestamp.as_secs(),
                         reply_to,
                         is_from_me: info.source.is_from_me,
                         is_group: info.source.is_group,
@@ -2645,7 +2660,7 @@ async fn handle_event(
                                 inbound_arc,
                             )));
                             metrics.record_received();
-                            dedup.mark_done(&info.id);
+                            dedup.mark_done(&msg_id);
                             if auto_mark_read && !info.source.is_from_me {
                                 let _ = rr_tx.send(ReadReceiptCmd::Seen {
                                     chat_jid: chat_jid_raw.clone(),
@@ -2654,23 +2669,23 @@ async fn handle_event(
                                     } else {
                                         None
                                     },
-                                    message_id: info.id.clone(),
+                                    message_id: msg_id.clone(),
                                 }).await;
                             }
                         }
                         Err(e) => {
                             // Channel closed — remove from dedup so message isn't lost
-                            dedup.remove(&info.id);
+                            dedup.remove(&msg_id);
                             warn!(error = %e, "inbound channel closed, message NOT deduped");
                         }
                     }
                 }
                 ExtractResult::Unhandled => {
-                    dedup.mark_done(&info.id);
+                    dedup.mark_done(&msg_id);
                     debug!(
-                        message_kind = message_kind(&msg),
-                        protocol_type = ?msg.protocol_message.as_ref().and_then(|p| p.r#type),
-                        secret_enc_type = ?msg.secret_encrypted_message.as_ref().and_then(|s| s.secret_enc_type),
+                        message_kind = message_kind(msg),
+                        protocol_type = ?msg.protocol_message.as_option().and_then(|p| p.r#type),
+                        secret_enc_type = ?msg.secret_encrypted_message.as_option().and_then(|s| s.secret_enc_type),
                         chat = %info.source.chat,
                         sender = %sender,
                         "unhandled inbound message type"
@@ -2678,7 +2693,7 @@ async fn handle_event(
                 }
                 ExtractResult::TransientFailure => {
                     // Remove from dedup so the message can be retried on redeliver
-                    dedup.remove(&info.id);
+                    dedup.remove(&msg_id);
                     warn!(
                         id = %info.id,
                         chat = %info.source.chat,
@@ -2686,15 +2701,15 @@ async fn handle_event(
                     );
                 }
             }
+            }
         }
         Event::LoggedOut(reason) => {
             warn!(reason = ?reason.reason, on_connect = reason.on_connect, "WhatsApp logged out — clearing auth for re-pairing");
             set_client_handle(client_handle, None);
             let _ = rr_tx.send(ReadReceiptCmd::SetClient(None)).await;
-            // Clear stored credentials so next reconnect triggers QR pairing
-            if let Err(e) = store.clear_device().await {
-                error!(error = %e, "failed to clear device auth after logout");
-            }
+            // The stored credentials are cleared once the client has stopped
+            // (run_bot_session), so the next session shows a QR code.
+            logged_out.store(true, Ordering::Relaxed);
             request_disconnect(client.clone());
             metrics.record_disconnect();
             let _ = state_tx.send(BridgeState::Disconnected);
@@ -2718,7 +2733,7 @@ async fn handle_event(
             let _ = state_tx.send(BridgeState::Disconnected);
         }
         Event::TemporaryBan(ban) => {
-            error!(?ban.code, ban_expires_secs = ban.expire.num_seconds(), "temporarily banned by WhatsApp");
+            error!(?ban.code, ban_expires_secs = ban.expire.as_secs(), "temporarily banned by WhatsApp");
             set_client_handle(client_handle, None);
             let _ = rr_tx.send(ReadReceiptCmd::SetClient(None)).await;
             stop_reconnect.store(true, Ordering::Relaxed);
@@ -2736,7 +2751,7 @@ async fn handle_event(
             let _ = state_tx.send(BridgeState::Disconnected);
         }
         Event::ConnectFailure(failure) => {
-            error!(reason = ?failure.reason, message = %failure.message, "WhatsApp connect failure");
+            error!(reason = ?failure.reason, message = ?failure.message, "WhatsApp connect failure");
             set_client_handle(client_handle, None);
             let _ = rr_tx.send(ReadReceiptCmd::SetClient(None)).await;
             if !failure.reason.should_reconnect() {
@@ -2830,7 +2845,7 @@ async fn handle_event(
                 sender: sender.clone(),
                 sender_raw: sender.clone(),
                 push_name: String::new(),
-                timestamp: receipt.timestamp.timestamp(),
+                timestamp: receipt.timestamp.as_secs(),
                 content: InboundContent::DeliveryReceipt {
                     message_ids: msg_ids,
                     status,
@@ -2883,17 +2898,11 @@ async fn handle_event(
                 let chat_jid = resolve_chat_jid(&update.source.chat.to_string(), pres_alt, store).await;
                 let sender = resolve_sender(&update.source.sender.to_string(), pres_alt, store).await;
                 let evt = match update.state {
-                    wacore::types::presence::ChatPresence::Composing => {
-                        match update.media {
-                            wacore::types::presence::ChatPresenceMedia::Audio => {
-                                PresenceEvent::Recording { chat_jid, sender }
-                            }
-                            _ => PresenceEvent::Composing { chat_jid, sender },
-                        }
+                    wacore::types::presence::ChatActivity::Typing => PresenceEvent::Composing { chat_jid, sender },
+                    wacore::types::presence::ChatActivity::RecordingAudio => {
+                        PresenceEvent::Recording { chat_jid, sender }
                     }
-                    wacore::types::presence::ChatPresence::Paused => {
-                        PresenceEvent::Paused { chat_jid, sender }
-                    }
+                    _ => PresenceEvent::Paused { chat_jid, sender },
                 };
                 let _ = ptx.try_send(evt);
             }
@@ -2901,8 +2910,8 @@ async fn handle_event(
         Event::Presence(update) => {
             if let Some(ref ptx) = presence_tx {
                 let jid = update.from.to_string();
-                let last_seen = update.last_seen.map(|dt| dt.timestamp());
-                let evt = if update.unavailable {
+                let last_seen = update.last_seen.map(|dt| dt.as_secs());
+                let evt = if update.status == wacore::types::presence::PresenceStatus::Unavailable {
                     PresenceEvent::Offline { jid, last_seen }
                 } else {
                     PresenceEvent::Online { jid, last_seen }
@@ -2910,7 +2919,7 @@ async fn handle_event(
                 let _ = ptx.try_send(evt);
             }
         }
-        // ----- wa-rs v0.5.0 event variants -----
+        // ----- other wa-rs events -----
 
         Event::QrScannedWithoutMultidevice(_) => {
             warn!("QR scanned but phone does not have multi-device enabled — pairing will fail");
@@ -2928,82 +2937,52 @@ async fn handle_event(
             // Invalidate cache so next query fetches fresh data
             group_cache.lock().invalidate(&update.group_jid.to_string());
         }
-        Event::JoinedGroup(lazy) => {
-            if let Some(conv) = lazy.get() {
-                if conv.id.ends_with("@g.us") {
-                    info!(group = %conv.id, "joined new group");
-                    group_cache.lock().invalidate(&conv.id);
+        Event::HistorySync(lazy) => {
+            // Only RECENT / ON_DEMAND chunks reach here when skip_history_sync is on
+            // (see RecentHistoryOnly). Import the last text messages of each chat into
+            // the history table, off the event loop: decoding a chunk is CPU work.
+            let st = store.clone();
+            let gc = group_cache.clone();
+            let lazy = (**lazy).clone();
+            // Our own phone number (bare user part, the same form `resolve_sender` gives
+            // live messages). Falls back to our LID when the PN is not known yet.
+            let own_sender = client.pn().or_else(|| client.lid()).map(|j| j.user.to_string());
+            tokio::spawn(async move {
+                let sync_type = lazy.sync_type();
+                let conversations = tokio::task::spawn_blocking(move || {
+                    lazy.get().map(|hs| {
+                        hs.conversations
+                            .iter()
+                            .map(|c| {
+                                let msgs: Vec<wa::WebMessageInfo> = c
+                                    .messages
+                                    .iter()
+                                    .take(HISTORY_MESSAGES_PER_CHAT)
+                                    .filter_map(|m| m.message.as_option().cloned())
+                                    .collect();
+                                (c.id.clone(), msgs)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .await
+                .ok()
+                .flatten();
+                let Some(conversations) = conversations else {
+                    info!(sync_type, "history sync chunk could not be decoded");
+                    return;
+                };
+                debug!(sync_type, chats = conversations.len(), "history sync chunk received");
+                for (conv_id, messages) in conversations {
+                    if conv_id.ends_with("@g.us") {
+                        gc.lock().invalidate(&conv_id);
+                    }
+                    if should_ignore_jid(&conv_id) {
+                        continue;
+                    }
+                    import_history_messages(&st, &conv_id, &messages, own_sender.as_deref()).await;
                 }
-                if !should_ignore_jid(&conv.id) {
-                    let st = store.clone();
-                    let lazy_clone = lazy.clone();
-                    // Our own phone number (bare user part, the same form `resolve_sender` gives
-                    // live messages). Falls back to our LID when the PN is not known yet.
-                    let own_sender = match client.get_pn().await {
-                        Some(pn) => Some(pn.user.clone()),
-                        None => client.get_lid().await.map(|lid| lid.user.clone()),
-                    };
-                    tokio::spawn(async move {
-                        if let Some(full_conv) = lazy_clone.get_with_messages() {
-                            let chat_jid = resolve_chat_jid(&full_conv.id, None, &st).await;
-                            let is_group_chat = chat_jid.ends_with("@g.us");
-                            for hs_msg in full_conv.messages.iter().take(25) {
-                                let Some(ref web_msg) = hs_msg.message else { continue };
-                                let Some(ref raw_msg) = web_msg.message else { continue };
-                                let unwrapped_dsm = wacore::messages::unwrap_device_sent(raw_msg.clone());
-                                let inner = unwrap_to_inner(&unwrapped_dsm);
-                                let body_opt = inner
-                                    .conversation
-                                    .clone()
-                                    .or_else(|| inner.extended_text_message.as_ref().and_then(|e| e.text.clone()));
-                                let Some(body) = body_opt.filter(|s| !s.trim().is_empty()) else { continue };
-                                let msg_id = web_msg.key.id.clone().unwrap_or_default();
-                                if msg_id.is_empty() {
-                                    continue;
-                                }
-                                let is_from_me = web_msg.key.from_me.unwrap_or(false);
-                                let sender = if is_from_me {
-                                    match &own_sender {
-                                        Some(own) => own.clone(),
-                                        None => {
-                                            debug!(msg_id = %msg_id, "skipping own history message: own JID unknown");
-                                            continue;
-                                        }
-                                    }
-                                } else {
-                                    // History sync puts a group sender in WebMessageInfo.participant;
-                                    // key.participant is usually empty there.
-                                    let participant = web_msg
-                                        .key
-                                        .participant
-                                        .clone()
-                                        .or_else(|| web_msg.participant.clone())
-                                        .filter(|p| !p.is_empty());
-                                    match participant {
-                                        Some(p) => resolve_sender(&p, None, &st).await,
-                                        None if !is_group_chat => resolve_sender(&chat_jid, None, &st).await,
-                                        None => {
-                                            debug!(msg_id = %msg_id, chat = %chat_jid, "skipping group history message without sender");
-                                            continue;
-                                        }
-                                    }
-                                };
-                                let ts = web_msg.message_timestamp.unwrap_or(0) as i64;
-                                // History goes to the history table only. It is not re-announced as a
-                                // live `Inbound` event; consumers pick it up through /api/history.
-                                if let Err(e) = st
-                                    .insert_inbound(&chat_jid, &sender, &msg_id, "text", Some(&body), ts, None)
-                                    .await
-                                {
-                                    debug!(error = %e, msg_id = %msg_id, "history message not stored (may be duplicate)");
-                                }
-                            }
-                        }
-                    });
-                }
-            } else {
-                info!("joined new group (could not decode conversation)");
-            }
+            });
         }
         Event::DeleteChatUpdate(update) => {
             let jid = update.jid.to_string();
@@ -3045,9 +3024,6 @@ async fn handle_event(
         }
         Event::ContactUpdate(update) => {
             debug!(jid = %update.jid, "contact action synced");
-        }
-        Event::PushNameUpdate(update) => {
-            debug!(jid = %update.jid, "contact push name changed");
         }
         Event::SelfPushNameUpdated(update) => {
             debug!(old = %update.old_name, new = %update.new_name, "own push name updated");
@@ -3110,7 +3086,7 @@ async fn handle_event(
         }
         Event::LabelAssociationUpdate(update) => {
             let labeled = update.action.labeled.unwrap_or(false);
-            let chat_jid = update.target_jid.to_string();
+            let chat_jid = update.chat_jid.to_string();
             debug!(
                 label_id = %update.label_id,
                 chat_jid = %chat_jid,
@@ -3132,9 +3108,6 @@ async fn handle_event(
                     )));
                 }
             });
-        }
-        Event::HistorySync(_) => {
-            debug!("history sync chunk received (ignored — skip_history_sync active)");
         }
         Event::OfflineSyncPreview(_) => {
             debug!("offline sync preview received");
@@ -3165,23 +3138,23 @@ async fn handle_event(
 /// Returns a reference to the innermost message (or the original if not wrapped).
 fn unwrap_to_inner(msg: &wa::Message) -> &wa::Message {
     // ephemeral_message wraps the actual content
-    if let Some(ref eph) = msg.ephemeral_message {
-        if let Some(ref inner) = eph.message {
+    if let Some(eph) = msg.ephemeral_message.as_option() {
+        if let Some(inner) = eph.message.as_option() {
             return unwrap_to_inner(inner);
         }
     }
-    if let Some(ref vo) = msg.view_once_message {
-        if let Some(ref inner) = vo.message {
+    if let Some(vo) = msg.view_once_message.as_option() {
+        if let Some(inner) = vo.message.as_option() {
             return unwrap_to_inner(inner);
         }
     }
-    if let Some(ref vo2) = msg.view_once_message_v2 {
-        if let Some(ref inner) = vo2.message {
+    if let Some(vo2) = msg.view_once_message_v2.as_option() {
+        if let Some(inner) = vo2.message.as_option() {
             return unwrap_to_inner(inner);
         }
     }
-    if let Some(ref vo2_ext) = msg.view_once_message_v2_extension {
-        if let Some(ref inner) = vo2_ext.message {
+    if let Some(vo2_ext) = msg.view_once_message_v2_extension.as_option() {
+        if let Some(inner) = vo2_ext.message.as_option() {
             return unwrap_to_inner(inner);
         }
     }
@@ -3191,23 +3164,23 @@ fn unwrap_to_inner(msg: &wa::Message) -> &wa::Message {
 /// Extract reply context (stanza_id, participant, quoted text) from any message variant.
 fn extract_reply_to(msg: &wa::Message) -> Option<ReplyContext> {
     // Find context_info from any message variant that carries it
-    let ctx = msg.extended_text_message.as_ref().and_then(|m| m.context_info.as_deref())
-        .or_else(|| msg.image_message.as_ref().and_then(|m| m.context_info.as_deref()))
-        .or_else(|| msg.video_message.as_ref().and_then(|m| m.context_info.as_deref()))
-        .or_else(|| msg.audio_message.as_ref().and_then(|m| m.context_info.as_deref()))
-        .or_else(|| msg.document_message.as_ref().and_then(|m| m.context_info.as_deref()))
-        .or_else(|| msg.sticker_message.as_ref().and_then(|m| m.context_info.as_deref()));
+    let ctx = msg.extended_text_message.as_option().and_then(|m| m.context_info.as_option())
+        .or_else(|| msg.image_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| msg.video_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| msg.audio_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| msg.document_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| msg.sticker_message.as_option().and_then(|m| m.context_info.as_option()));
 
     let ctx = ctx?;
     let stanza_id = ctx.stanza_id.as_ref()?;
 
     // Extract quoted text from the quoted_message proto if available
-    let quoted_text = ctx.quoted_message.as_deref().and_then(|qm| {
+    let quoted_text = ctx.quoted_message.as_option().and_then(|qm| {
         qm.conversation.clone()
-            .or_else(|| qm.extended_text_message.as_ref().and_then(|e| e.text.clone()))
-            .or_else(|| qm.image_message.as_ref().and_then(|i| i.caption.clone()))
-            .or_else(|| qm.video_message.as_ref().and_then(|v| v.caption.clone()))
-            .or_else(|| qm.document_message.as_ref().and_then(|d| d.caption.clone()))
+            .or_else(|| qm.extended_text_message.as_option().and_then(|e| e.text.clone()))
+            .or_else(|| qm.image_message.as_option().and_then(|i| i.caption.clone()))
+            .or_else(|| qm.video_message.as_option().and_then(|v| v.caption.clone()))
+            .or_else(|| qm.document_message.as_option().and_then(|d| d.caption.clone()))
     });
 
     Some(ReplyContext {
@@ -3226,12 +3199,12 @@ struct ContextMeta {
 
 /// Extract forwarding metadata, mentions, and ephemeral timer from any message variant's context_info.
 fn extract_context_meta(msg: &wa::Message) -> ContextMeta {
-    let ctx = msg.extended_text_message.as_ref().and_then(|m| m.context_info.as_deref())
-        .or_else(|| msg.image_message.as_ref().and_then(|m| m.context_info.as_deref()))
-        .or_else(|| msg.video_message.as_ref().and_then(|m| m.context_info.as_deref()))
-        .or_else(|| msg.audio_message.as_ref().and_then(|m| m.context_info.as_deref()))
-        .or_else(|| msg.document_message.as_ref().and_then(|m| m.context_info.as_deref()))
-        .or_else(|| msg.sticker_message.as_ref().and_then(|m| m.context_info.as_deref()));
+    let ctx = msg.extended_text_message.as_option().and_then(|m| m.context_info.as_option())
+        .or_else(|| msg.image_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| msg.video_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| msg.audio_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| msg.document_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| msg.sticker_message.as_option().and_then(|m| m.context_info.as_option()));
 
     match ctx {
         Some(ci) => ContextMeta {
@@ -3267,25 +3240,25 @@ async fn extract_content(
 
 /// Inner recursive extractor with depth limit.
 /// `ProtocolMessage.Type.REVOKE`
-const PROTOCOL_REVOKE: i32 = 0;
+const PROTOCOL_REVOKE: wa::message::protocol_message::Type = wa::message::protocol_message::Type::REVOKE;
 /// `ProtocolMessage.Type.MESSAGE_EDIT`
-const PROTOCOL_MESSAGE_EDIT: i32 = 14;
+const PROTOCOL_MESSAGE_EDIT: wa::message::protocol_message::Type = wa::message::protocol_message::Type::MESSAGE_EDIT;
 
 /// Build an `Edit` from a protocol message carrying `key` (the edited message) and
 /// `edited_message` (its new content). Used for both the legacy wrapper and MESSAGE_EDIT.
 fn edit_from_protocol(proto: &wa::message::ProtocolMessage) -> InboundContent {
-    let target_id = proto.key.as_ref().and_then(|k| k.id.clone()).unwrap_or_default();
-    let edited = proto.edited_message.as_deref();
+    let target_id = proto.key.as_option().and_then(|k| k.id.clone()).unwrap_or_default();
+    let edited = proto.edited_message.as_option();
     let new_text = edited
         .and_then(|m| {
             m.conversation.clone().or_else(|| {
-                m.extended_text_message.as_ref().and_then(|e| e.text.clone())
+                m.extended_text_message.as_option().and_then(|e| e.text.clone())
             })
         })
         .unwrap_or_default();
     let mentions = edited
-        .and_then(|m| m.extended_text_message.as_ref())
-        .and_then(|e| e.context_info.as_ref())
+        .and_then(|m| m.extended_text_message.as_option())
+        .and_then(|e| e.context_info.as_option())
         .map(|ci| ci.mentioned_jid.clone())
         .unwrap_or_default();
     InboundContent::Edit { target_id, new_text, mentions }
@@ -3307,7 +3280,7 @@ async fn extract_content_inner(
     // voice notes, so check audio/image/video/document BEFORE text fields. ---
 
     // --- Image ---
-    if let Some(ref img) = msg.image_message {
+    if let Some(img) = msg.image_message.as_option() {
         if let Some(len) = img.file_length {
             if len > MAX_MEDIA_BYTES { warn!(size = len, "image exceeds size limit, skipping"); return ExtractResult::Unhandled; }
         }
@@ -3316,7 +3289,7 @@ async fn extract_content_inner(
         let width = img.width;
         let height = img.height;
         let _permit = dl_semaphore.acquire().await.expect("semaphore closed");
-        match client.download(img.as_ref() as &dyn Downloadable).await {
+        match client.download(img as &dyn Downloadable, DownloadLimits::default()).await {
             Ok(data) => {
                 if data.len() as u64 > MAX_MEDIA_BYTES { warn!(size = data.len(), "downloaded image exceeds size limit"); return ExtractResult::Unhandled; }
                 return ExtractResult::Content(InboundContent::Image { data: data.into(), mime, caption, width, height });
@@ -3329,7 +3302,7 @@ async fn extract_content_inner(
     }
 
     // --- Video (includes PTV/video notes) ---
-    if let Some(vid) = msg.video_message.as_deref().or(msg.ptv_message.as_deref()) {
+    if let Some(vid) = msg.video_message.as_option().or(msg.ptv_message.as_option()) {
         if let Some(len) = vid.file_length {
             if len > MAX_MEDIA_BYTES { warn!(size = len, "video exceeds size limit, skipping"); return ExtractResult::Unhandled; }
         }
@@ -3340,7 +3313,7 @@ async fn extract_content_inner(
         let height = vid.height;
         let is_gif = vid.gif_playback.unwrap_or(false);
         let _permit = dl_semaphore.acquire().await.expect("semaphore closed");
-        match client.download(vid as &dyn Downloadable).await {
+        match client.download(vid as &dyn Downloadable, DownloadLimits::default()).await {
             Ok(data) => {
                 if data.len() as u64 > MAX_MEDIA_BYTES { warn!(size = data.len(), "downloaded video exceeds size limit"); return ExtractResult::Unhandled; }
                 return ExtractResult::Content(InboundContent::Video { data: data.into(), mime, caption, seconds, width, height, is_gif });
@@ -3353,7 +3326,7 @@ async fn extract_content_inner(
     }
 
     // --- Audio ---
-    if let Some(ref aud) = msg.audio_message {
+    if let Some(aud) = msg.audio_message.as_option() {
         if let Some(len) = aud.file_length {
             if len > MAX_MEDIA_BYTES { warn!(size = len, "audio exceeds size limit, skipping"); return ExtractResult::Unhandled; }
         }
@@ -3361,7 +3334,7 @@ async fn extract_content_inner(
         let seconds = aud.seconds;
         let is_voice = aud.ptt.unwrap_or(false);
         let _permit = dl_semaphore.acquire().await.expect("semaphore closed");
-        match client.download(aud.as_ref() as &dyn Downloadable).await {
+        match client.download(aud as &dyn Downloadable, DownloadLimits::default()).await {
             Ok(data) => {
                 if data.len() as u64 > MAX_MEDIA_BYTES { warn!(size = data.len(), "downloaded audio exceeds size limit"); return ExtractResult::Unhandled; }
                 return ExtractResult::Content(InboundContent::Audio { data: data.into(), mime, seconds, is_voice });
@@ -3374,7 +3347,7 @@ async fn extract_content_inner(
     }
 
     // --- Document ---
-    if let Some(ref doc) = msg.document_message {
+    if let Some(doc) = msg.document_message.as_option() {
         if let Some(len) = doc.file_length {
             if len > MAX_MEDIA_BYTES { warn!(size = len, "document exceeds size limit, skipping"); return ExtractResult::Unhandled; }
         }
@@ -3383,7 +3356,7 @@ async fn extract_content_inner(
         let caption = doc.caption.clone();
         let page_count = doc.page_count;
         let _permit = dl_semaphore.acquire().await.expect("semaphore closed");
-        match client.download(doc.as_ref() as &dyn Downloadable).await {
+        match client.download(doc as &dyn Downloadable, DownloadLimits::default()).await {
             Ok(data) => {
                 if data.len() as u64 > MAX_MEDIA_BYTES { warn!(size = data.len(), "downloaded document exceeds size limit"); return ExtractResult::Unhandled; }
                 return ExtractResult::Content(InboundContent::Document { data: data.into(), mime, filename, caption, page_count });
@@ -3396,9 +3369,9 @@ async fn extract_content_inner(
     }
 
     // --- Document with caption (wrapper) ---
-    if let Some(ref dwc) = msg.document_with_caption_message {
-        if let Some(ref inner) = dwc.message {
-            if let Some(ref doc) = inner.document_message {
+    if let Some(dwc) = msg.document_with_caption_message.as_option() {
+        if let Some(inner) = dwc.message.as_option() {
+            if let Some(doc) = inner.document_message.as_option() {
                 if let Some(len) = doc.file_length {
                     if len > MAX_MEDIA_BYTES { warn!(size = len, "document exceeds size limit, skipping"); return ExtractResult::Unhandled; }
                 }
@@ -3407,7 +3380,7 @@ async fn extract_content_inner(
                 let caption = doc.caption.clone();
                 let page_count = doc.page_count;
                 let _permit = dl_semaphore.acquire().await.expect("semaphore closed");
-                match client.download(doc.as_ref() as &dyn Downloadable).await {
+                match client.download(doc as &dyn Downloadable, DownloadLimits::default()).await {
                     Ok(data) => {
                         if data.len() as u64 > MAX_MEDIA_BYTES { warn!(size = data.len(), "downloaded document exceeds size limit"); return ExtractResult::Unhandled; }
                         return ExtractResult::Content(InboundContent::Document { data: data.into(), mime, filename, caption, page_count });
@@ -3422,7 +3395,7 @@ async fn extract_content_inner(
     }
 
     // --- Sticker ---
-    if let Some(ref stk) = msg.sticker_message {
+    if let Some(stk) = msg.sticker_message.as_option() {
         if let Some(len) = stk.file_length {
             if len > MAX_MEDIA_BYTES { warn!(size = len, "sticker exceeds size limit, skipping"); return ExtractResult::Unhandled; }
         }
@@ -3430,7 +3403,7 @@ async fn extract_content_inner(
         let is_animated = stk.is_animated.unwrap_or(false);
         let sticker_emoji = stk.accessibility_label.clone();
         let _permit = dl_semaphore.acquire().await.expect("semaphore closed");
-        match client.download(stk.as_ref() as &dyn Downloadable).await {
+        match client.download(stk as &dyn Downloadable, DownloadLimits::default()).await {
             Ok(data) => {
                 if data.len() as u64 > MAX_MEDIA_BYTES { warn!(size = data.len(), "downloaded sticker exceeds size limit"); return ExtractResult::Unhandled; }
                 return ExtractResult::Content(InboundContent::Sticker { data: data.into(), mime, is_animated, sticker_emoji });
@@ -3443,7 +3416,7 @@ async fn extract_content_inner(
     }
 
     // --- Location ---
-    if let Some(ref loc) = msg.location_message {
+    if let Some(loc) = msg.location_message.as_option() {
         if let (Some(lat), Some(lon)) = (loc.degrees_latitude, loc.degrees_longitude) {
             let url = loc.url.clone().or_else(|| Some(format!("https://maps.google.com/maps?q={lat},{lon}")));
             return ExtractResult::Content(InboundContent::Location {
@@ -3458,7 +3431,7 @@ async fn extract_content_inner(
     }
 
     // --- Live location (snapshot with is_live=true) ---
-    if let Some(ref loc) = msg.live_location_message {
+    if let Some(loc) = msg.live_location_message.as_option() {
         if let (Some(lat), Some(lon)) = (loc.degrees_latitude, loc.degrees_longitude) {
             let url = Some(format!("https://maps.google.com/maps?q={lat},{lon}"));
             return ExtractResult::Content(InboundContent::Location {
@@ -3473,7 +3446,7 @@ async fn extract_content_inner(
     }
 
     // --- Contact ---
-    if let Some(ref contact) = msg.contact_message {
+    if let Some(contact) = msg.contact_message.as_option() {
         return ExtractResult::Content(InboundContent::Contact {
             display_name: contact.display_name.clone().unwrap_or_default(),
             vcard: contact.vcard.clone().unwrap_or_default(),
@@ -3482,7 +3455,7 @@ async fn extract_content_inner(
     }
 
     // --- Multiple contacts ---
-    if let Some(ref arr) = msg.contacts_array_message {
+    if let Some(arr) = msg.contacts_array_message.as_option() {
         if let Some(first) = arr.contacts.first() {
             let additional: Vec<(String, String)> = arr.contacts.iter().skip(1)
                 .map(|c| (
@@ -3501,8 +3474,8 @@ async fn extract_content_inner(
     }
 
     // --- Reaction ---
-    if let Some(ref reaction) = msg.reaction_message {
-        if let Some(ref key) = reaction.key {
+    if let Some(reaction) = msg.reaction_message.as_option() {
+        if let Some(key) = reaction.key.as_option() {
             let target_id = key.id.clone().unwrap_or_default();
             let emoji = reaction.text.clone().unwrap_or_default();
             let target_sender = key.participant.clone();
@@ -3525,8 +3498,8 @@ async fn extract_content_inner(
     // These carry encrypted payloads we can't decrypt at the bridge level.
     // We cannot distinguish add vs remove without decryption, so log and skip
     // rather than surfacing misleading data to downstream consumers.
-    if let Some(ref enc_react) = msg.enc_reaction_message {
-        if let Some(ref key) = enc_react.target_message_key {
+    if let Some(enc_react) = msg.enc_reaction_message.as_option() {
+        if let Some(key) = enc_react.target_message_key.as_option() {
             let target_id = key.id.clone().unwrap_or_default();
             debug!(target_id = %target_id, "skipping enc_reaction_message (encrypted, cannot determine add/remove)");
         }
@@ -3534,26 +3507,26 @@ async fn extract_content_inner(
     }
 
     // --- Edit, legacy form: edited_message { protocol_message { edited_message } } ---
-    if let Some(ref edited) = msg.edited_message {
-        if let Some(ref inner) = edited.message {
-            if let Some(ref proto) = inner.protocol_message {
+    if let Some(edited) = msg.edited_message.as_option() {
+        if let Some(inner) = edited.message.as_option() {
+            if let Some(proto) = inner.protocol_message.as_option() {
                 return ExtractResult::Content(edit_from_protocol(proto));
             }
         }
     }
 
     // --- Protocol message (revokes / deletes, edits) ---
-    if let Some(ref proto) = msg.protocol_message {
+    if let Some(proto) = msg.protocol_message.as_option() {
         // Revoke = type 0 (REVOKE) with a key
         if proto.r#type == Some(PROTOCOL_REVOKE) {
-            if let Some(ref key) = proto.key {
+            if let Some(key) = proto.key.as_option() {
                 return ExtractResult::Content(InboundContent::Revoke {
                     target_id: key.id.clone().unwrap_or_default(),
                 });
             }
         }
         // Edit, current form: protocol_message { type: MESSAGE_EDIT, key, edited_message }
-        if proto.r#type == Some(PROTOCOL_MESSAGE_EDIT) && proto.edited_message.is_some() {
+        if proto.r#type == Some(PROTOCOL_MESSAGE_EDIT) && proto.edited_message.is_set() {
             return ExtractResult::Content(edit_from_protocol(proto));
         }
     }
@@ -3561,14 +3534,14 @@ async fn extract_content_inner(
     // --- Poll creation ---
     {
         // v4 is a FutureProofMessage wrapper; extract its inner poll_creation_message.
-        let v4_inner = msg.poll_creation_message_v4.as_deref()
-            .and_then(|fp| fp.message.as_deref())
-            .and_then(|m| m.poll_creation_message.as_deref());
-        let poll = msg.poll_creation_message.as_deref()
-            .or(msg.poll_creation_message_v2.as_deref())
-            .or(msg.poll_creation_message_v3.as_deref())
+        let v4_inner = msg.poll_creation_message_v4.as_option()
+            .and_then(|fp| fp.message.as_option())
+            .and_then(|m| m.poll_creation_message.as_option());
+        let poll = msg.poll_creation_message.as_option()
+            .or(msg.poll_creation_message_v2.as_option())
+            .or(msg.poll_creation_message_v3.as_option())
             .or(v4_inner)
-            .or(msg.poll_creation_message_v5.as_deref());
+            .or(msg.poll_creation_message_v5.as_option());
         if let Some(pc) = poll {
             let question = pc.name.clone().unwrap_or_default();
             let options: Vec<String> = pc.options.iter()
@@ -3594,9 +3567,9 @@ async fn extract_content_inner(
     }
 
     // --- Poll vote (update) ---
-    if let Some(ref pu) = msg.poll_update_message {
-        if let Some(ref vote_enc) = pu.vote {
-            if let Some(ref poll_key) = pu.poll_creation_message_key {
+    if let Some(pu) = msg.poll_update_message.as_option() {
+        if let Some(vote_enc) = pu.vote.as_option() {
+            if let Some(poll_key) = pu.poll_creation_message_key.as_option() {
                 let poll_id = poll_key.id.clone().unwrap_or_default();
                 let chat_jid = poll_key.remote_jid.clone().unwrap_or_default();
                 let ct = vote_enc.enc_payload.clone().unwrap_or_default();
@@ -3654,7 +3627,7 @@ async fn extract_content_inner(
             link_preview: None,
         });
     }
-    if let Some(ref ext) = msg.extended_text_message {
+    if let Some(ext) = msg.extended_text_message.as_option() {
         if let Some(ref text) = ext.text {
             // Extract link preview metadata if present
             let link_preview = ext.matched_text.as_ref().map(|url| InboundLinkPreview {
@@ -3670,25 +3643,25 @@ async fn extract_content_inner(
     }
 
     // --- Ephemeral wrapper (unwrap and recurse) ---
-    if let Some(ref eph) = msg.ephemeral_message {
-        if let Some(ref inner) = eph.message {
+    if let Some(eph) = msg.ephemeral_message.as_option() {
+        if let Some(inner) = eph.message.as_option() {
             return Box::pin(extract_content_inner(inner, client, dl_semaphore, depth + 1, store, sender_jid)).await;
         }
     }
 
     // --- View-once wrapper (unwrap and recurse) ---
-    if let Some(ref vo) = msg.view_once_message {
-        if let Some(ref inner) = vo.message {
+    if let Some(vo) = msg.view_once_message.as_option() {
+        if let Some(inner) = vo.message.as_option() {
             return Box::pin(extract_content_inner(inner, client, dl_semaphore, depth + 1, store, sender_jid)).await;
         }
     }
-    if let Some(ref vo2) = msg.view_once_message_v2 {
-        if let Some(ref inner) = vo2.message {
+    if let Some(vo2) = msg.view_once_message_v2.as_option() {
+        if let Some(inner) = vo2.message.as_option() {
             return Box::pin(extract_content_inner(inner, client, dl_semaphore, depth + 1, store, sender_jid)).await;
         }
     }
-    if let Some(ref vo2_ext) = msg.view_once_message_v2_extension {
-        if let Some(ref inner) = vo2_ext.message {
+    if let Some(vo2_ext) = msg.view_once_message_v2_extension.as_option() {
+        if let Some(inner) = vo2_ext.message.as_option() {
             return Box::pin(extract_content_inner(inner, client, dl_semaphore, depth + 1, store, sender_jid)).await;
         }
     }
@@ -3771,7 +3744,7 @@ async fn resolve_sender(sender_raw: &str, sender_alt: Option<&wacore_binary::jid
     // 1. Try sender_alt (inline PN from wa-rs)
     if let Some(alt) = sender_alt {
         if alt.server == "s.whatsapp.net" {
-            return alt.user.clone();
+            return alt.user.to_string();
         }
     }
 
@@ -4056,41 +4029,6 @@ fn select_poll_voter_jid(sender_jid: Option<&str>, poll_participant: Option<&str
 /// newsletter channels, server messages).
 /// Note: @lid JIDs are NOT dropped — they are valid DM identities after WhatsApp's
 /// migration and are resolved to phone-based JIDs by `resolve_chat_jid`.
-///
-/// Apply forwarding context to a message. Increments forwarding_score and sets is_forwarded.
-/// For plain `conversation` text (which has no context_info field), converts to extended_text_message.
-pub fn add_forward_context(mut msg: wa::Message) -> wa::Message {
-    // Helper: create or update context_info on a boxed optional
-    macro_rules! set_forward_ctx {
-        ($field:expr) => {
-            if let Some(ref mut inner) = $field {
-                let ci = inner.context_info.get_or_insert_with(|| Box::new(wa::ContextInfo::default()));
-                ci.is_forwarded = Some(true);
-                ci.forwarding_score = Some(ci.forwarding_score.unwrap_or(0) + 1);
-            }
-        };
-    }
-
-    // Convert plain conversation to extended_text so we can attach context_info
-    if let Some(text) = msg.conversation.take() {
-        msg.extended_text_message = Some(Box::new(wa::message::ExtendedTextMessage {
-            text: Some(text),
-            ..Default::default()
-        }));
-    }
-
-    set_forward_ctx!(msg.extended_text_message);
-    set_forward_ctx!(msg.image_message);
-    set_forward_ctx!(msg.video_message);
-    set_forward_ctx!(msg.audio_message);
-    set_forward_ctx!(msg.document_message);
-    set_forward_ctx!(msg.sticker_message);
-    set_forward_ctx!(msg.location_message);
-    set_forward_ctx!(msg.contact_message);
-
-    msg
-}
-
 fn should_ignore_jid(jid: &str) -> bool {
     jid == "status@broadcast"
         || jid.ends_with("@broadcast")
@@ -4102,39 +4040,39 @@ fn should_ignore_jid(jid: &str) -> bool {
 }
 
 fn message_kind(msg: &wa::Message) -> &'static str {
-    if msg.image_message.is_some() {
+    if msg.image_message.is_set() {
         "image"
-    } else if msg.video_message.is_some() || msg.ptv_message.is_some() {
+    } else if msg.video_message.is_set() || msg.ptv_message.is_set() {
         "video"
-    } else if msg.audio_message.is_some() {
+    } else if msg.audio_message.is_set() {
         "audio"
-    } else if msg.document_message.is_some() || msg.document_with_caption_message.is_some() {
+    } else if msg.document_message.is_set() || msg.document_with_caption_message.is_set() {
         "document"
-    } else if msg.reaction_message.is_some() || msg.enc_reaction_message.is_some() {
+    } else if msg.reaction_message.is_set() || msg.enc_reaction_message.is_set() {
         "reaction"
-    } else if msg.edited_message.is_some() {
+    } else if msg.edited_message.is_set() {
         "edit"
-    } else if msg.protocol_message.is_some() {
+    } else if msg.protocol_message.is_set() {
         "protocol"
-    } else if msg.poll_creation_message.is_some()
-        || msg.poll_creation_message_v2.is_some()
-        || msg.poll_creation_message_v3.is_some()
-        || msg.poll_creation_message_v4.is_some()
-        || msg.poll_update_message.is_some()
+    } else if msg.poll_creation_message.is_set()
+        || msg.poll_creation_message_v2.is_set()
+        || msg.poll_creation_message_v3.is_set()
+        || msg.poll_creation_message_v4.is_set()
+        || msg.poll_update_message.is_set()
     {
         "poll"
-    } else if msg.ephemeral_message.is_some() {
+    } else if msg.ephemeral_message.is_set() {
         "ephemeral"
-    } else if msg.view_once_message.is_some()
-        || msg.view_once_message_v2.is_some()
-        || msg.view_once_message_v2_extension.is_some()
+    } else if msg.view_once_message.is_set()
+        || msg.view_once_message_v2.is_set()
+        || msg.view_once_message_v2_extension.is_set()
     {
         "view_once"
-    } else if msg.location_message.is_some() || msg.live_location_message.is_some() {
+    } else if msg.location_message.is_set() || msg.live_location_message.is_set() {
         "location"
-    } else if msg.contact_message.is_some() || msg.contacts_array_message.is_some() {
+    } else if msg.contact_message.is_set() || msg.contacts_array_message.is_set() {
         "contact"
-    } else if msg.secret_encrypted_message.is_some() {
+    } else if msg.secret_encrypted_message.is_set() {
         "secret_encrypted"
     } else {
         "other"
@@ -4156,7 +4094,7 @@ fn get_client_handle(
 
 fn request_disconnect(client: Arc<Client>) {
     tokio::spawn(async move {
-        client.disconnect().await;
+        let _ = client.shutdown().await;
     });
 }
 
@@ -4196,16 +4134,20 @@ fn rand_jitter_ms(base_ms: u64) -> u64 {
 mod tests {
     use super::*;
 
-    fn edit_proto(r#type: i32, target: &str, new_text: &str) -> wa::message::ProtocolMessage {
-        wa::message::ProtocolMessage {
-            r#type: Some(r#type),
-            key: Some(wa::MessageKey { id: Some(target.into()), ..Default::default() }),
-            edited_message: Some(Box::new(wa::Message {
-                conversation: Some(new_text.into()),
-                ..Default::default()
-            })),
-            ..Default::default()
-        }
+    fn edit_proto(
+        r#type: wa::message::protocol_message::Type,
+        target: &str,
+        new_text: &str,
+    ) -> wa::message::ProtocolMessage {
+        let mut key = wa::MessageKey::default();
+        key.id = Some(target.into());
+        let mut edited = wa::Message::default();
+        edited.conversation = Some(new_text.into());
+        let mut proto = wa::message::ProtocolMessage::default();
+        proto.r#type = Some(r#type);
+        proto.key = key.into();
+        proto.edited_message = edited.into();
+        proto
     }
 
     #[test]
@@ -4225,17 +4167,14 @@ mod tests {
     #[test]
     fn test_edit_from_protocol_extended_text_and_mentions() {
         let mut proto = edit_proto(PROTOCOL_MESSAGE_EDIT, "X", "");
-        proto.edited_message = Some(Box::new(wa::Message {
-            extended_text_message: Some(Box::new(wa::message::ExtendedTextMessage {
-                text: Some("hi @alice".into()),
-                context_info: Some(Box::new(wa::ContextInfo {
-                    mentioned_jid: vec!["1@s.whatsapp.net".into()],
-                    ..Default::default()
-                })),
-                ..Default::default()
-            })),
-            ..Default::default()
-        }));
+        let mut ci = wa::ContextInfo::default();
+        ci.mentioned_jid = vec!["1@s.whatsapp.net".into()];
+        let mut ext = wa::message::ExtendedTextMessage::default();
+        ext.text = Some("hi @alice".into());
+        ext.context_info = ci.into();
+        let mut edited = wa::Message::default();
+        edited.extended_text_message = ext.into();
+        proto.edited_message = edited.into();
         match edit_from_protocol(&proto) {
             InboundContent::Edit { new_text, mentions, .. } => {
                 assert_eq!(new_text, "hi @alice");
@@ -4243,6 +4182,76 @@ mod tests {
             }
             other => panic!("expected Edit, got {other:?}"),
         }
+    }
+
+    fn history_msg(id: &str, from_me: bool, participant: Option<&str>, text: &str, ts: u64) -> wa::WebMessageInfo {
+        let mut key = wa::MessageKey::default();
+        key.id = Some(id.into());
+        key.from_me = Some(from_me);
+        let mut msg = wa::Message::default();
+        msg.conversation = Some(text.into());
+        let mut web = wa::WebMessageInfo::default();
+        web.key = key.into();
+        web.message = msg.into();
+        web.message_timestamp = Some(ts);
+        web.participant = participant.map(str::to_string);
+        web
+    }
+
+    #[tokio::test]
+    async fn test_import_history_messages() {
+        let root = std::env::temp_dir().join(format!("whatsrust-history-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::new(&root.join("whatsapp.db")).unwrap();
+
+        // DM: incoming message is attributed to the chat, own message to us; blank text is skipped.
+        let dm = "5511988887777@s.whatsapp.net";
+        let msgs = [
+            history_msg("H1", false, None, "oi", 100),
+            history_msg("H2", true, None, "tudo bem?", 101),
+            history_msg("H3", false, None, "   ", 102),
+        ];
+        import_history_messages(&store, dm, &msgs, Some("5511900000000")).await;
+        let rows = store.search_inbound(Some(dm), None, 10, None).await.unwrap();
+        let mut got: Vec<(String, String)> = rows.iter().map(|r| (r.message_id.clone(), r.sender_jid.clone())).collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![("H1".to_string(), "5511988887777".to_string()), ("H2".to_string(), "5511900000000".to_string())]
+        );
+
+        // Group: the sender comes from WebMessageInfo.participant; without one the message is skipped.
+        let group = "120363000000000000@g.us";
+        let msgs = [
+            history_msg("G1", false, Some("5511977776666@s.whatsapp.net"), "bom dia", 200),
+            history_msg("G2", false, None, "sem remetente", 201),
+        ];
+        import_history_messages(&store, group, &msgs, None).await;
+        let rows = store.search_inbound(Some(group), None, 10, None).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].sender_jid, "5511977776666");
+        assert_eq!(rows[0].body_text.as_deref(), Some("bom dia"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_recent_history_only_admission() {
+        use whatsapp_rust::{HistorySyncAdmission, HistorySyncDecision, HistorySyncMetadata};
+        let decide = |sync_type: Option<i32>| {
+            let mut meta = HistorySyncMetadata::default();
+            meta.sync_type = sync_type;
+            RecentHistoryOnly.decide(&meta)
+        };
+        // INITIAL_BOOTSTRAP (0), FULL (2), PUSH_NAME (4): acknowledged and dropped.
+        assert_eq!(decide(Some(0)), HistorySyncDecision::RejectAndAcknowledge);
+        assert_eq!(decide(Some(2)), HistorySyncDecision::RejectAndAcknowledge);
+        assert_eq!(decide(Some(4)), HistorySyncDecision::RejectAndAcknowledge);
+        assert_eq!(decide(None), HistorySyncDecision::RejectAndAcknowledge);
+        // RECENT (3), ON_DEMAND (6), RECENT_CONVERSATIONS_ON_DEMAND (9): processed.
+        assert_eq!(decide(Some(3)), HistorySyncDecision::Accept);
+        assert_eq!(decide(Some(6)), HistorySyncDecision::Accept);
+        assert_eq!(decide(Some(9)), HistorySyncDecision::Accept);
     }
 
     #[test]
@@ -4545,5 +4554,117 @@ mod tests {
         let path2 = std::path::Path::new("report.pdf");
         let safe2 = path2.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         assert_eq!(safe2, "report.pdf");
+    }
+}
+
+/// Convert upstream group metadata into the bridge's `GroupInfo`.
+fn group_info_from_metadata(metadata: whatsapp_rust::features::GroupMetadata) -> GroupInfo {
+    GroupInfo {
+        jid: metadata.id.to_string(),
+        subject: metadata.subject.unwrap_or_default(),
+        participants: metadata
+            .participants
+            .into_iter()
+            .map(|p| GroupParticipantInfo {
+                is_admin: p.is_admin(),
+                jid: p.jid.to_string(),
+                phone: p.phone_number.map(|pn| pn.to_string()),
+            })
+            .collect(),
+    }
+}
+
+/// Address a message for chat actions (star, delete for me).
+fn message_ref<'a>(
+    chat: &'a Jid,
+    message_id: &str,
+    sender: Option<&'a Jid>,
+    from_me: bool,
+) -> Result<whatsapp_rust::MessageRef<'a>> {
+    let id = whatsapp_rust::MessageId::new(message_id).map_err(|e| anyhow::anyhow!("message id: {e}"))?;
+    whatsapp_rust::MessageRef::new(chat, id, sender, from_me).map_err(|e| anyhow::anyhow!("message reference: {e}"))
+}
+
+/// How many of the most recent messages of each chat a history sync chunk imports.
+const HISTORY_MESSAGES_PER_CHAT: usize = 25;
+
+/// Store the text messages of one history-sync conversation in the history table.
+/// History is not re-announced as a live `Inbound` event; consumers pick it up
+/// through /api/history.
+async fn import_history_messages(
+    st: &Store,
+    conv_id: &str,
+    messages: &[wa::WebMessageInfo],
+    own_sender: Option<&str>,
+) {
+    let chat_jid = resolve_chat_jid(conv_id, None, st).await;
+    let is_group_chat = chat_jid.ends_with("@g.us");
+    for web_msg in messages {
+        let Some(raw_msg) = web_msg.message.as_option() else { continue };
+        let unwrapped_dsm = wacore::messages::unwrap_device_sent(raw_msg.clone());
+        let inner = unwrap_to_inner(&unwrapped_dsm);
+        let body_opt = inner
+            .conversation
+            .clone()
+            .or_else(|| inner.extended_text_message.as_option().and_then(|e| e.text.clone()));
+        let Some(body) = body_opt.filter(|s| !s.trim().is_empty()) else { continue };
+        let msg_id = web_msg.key.id.clone().unwrap_or_default();
+        if msg_id.is_empty() {
+            continue;
+        }
+        let is_from_me = web_msg.key.from_me.unwrap_or(false);
+        let sender = if is_from_me {
+            match own_sender {
+                Some(own) => own.to_string(),
+                None => {
+                    debug!(msg_id = %msg_id, "skipping own history message: own JID unknown");
+                    continue;
+                }
+            }
+        } else {
+            // History sync puts a group sender in WebMessageInfo.participant;
+            // key.participant is usually empty there.
+            let participant = web_msg
+                .key
+                .participant
+                .clone()
+                .or_else(|| web_msg.participant.clone())
+                .filter(|p| !p.is_empty());
+            match participant {
+                Some(p) => resolve_sender(&p, None, st).await,
+                None if !is_group_chat => resolve_sender(&chat_jid, None, st).await,
+                None => {
+                    debug!(msg_id = %msg_id, chat = %chat_jid, "skipping group history message without sender");
+                    continue;
+                }
+            }
+        };
+        let ts = web_msg.message_timestamp.unwrap_or(0) as i64;
+        if let Err(e) = st.insert_inbound(&chat_jid, &sender, &msg_id, "text", Some(&body), ts, None).await {
+            debug!(error = %e, msg_id = %msg_id, "history message not stored (may be duplicate)");
+        }
+    }
+}
+
+/// History-sync admission used when `skip_history_sync` is on: the large initial
+/// bootstrap / full / push-name chunks are acknowledged and dropped (so the phone
+/// stops re-uploading them), while RECENT and ON_DEMAND chunks are processed.
+struct RecentHistoryOnly;
+
+impl whatsapp_rust::HistorySyncAdmission for RecentHistoryOnly {
+    fn decide(&self, metadata: &whatsapp_rust::HistorySyncMetadata<'_>) -> whatsapp_rust::HistorySyncDecision {
+        use waproto::protobuf::Enumeration;
+        use wa::message::HistorySyncType;
+        let wanted = metadata.sync_type.and_then(HistorySyncType::from_i32).is_some_and(|t| {
+            matches!(
+                t,
+                HistorySyncType::RECENT | HistorySyncType::ON_DEMAND | HistorySyncType::RECENT_CONVERSATIONS_ON_DEMAND
+            )
+        });
+        if wanted {
+            whatsapp_rust::HistorySyncDecision::Accept
+        } else {
+            whatsapp_rust::HistorySyncDecision::RejectAndAcknowledge
+        }
     }
 }

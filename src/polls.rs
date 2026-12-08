@@ -12,7 +12,7 @@
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use hkdf::Hkdf;
-use prost::Message as ProstMessage;
+use waproto::prelude::ProtoMessage;
 use sha2::Sha256;
 use waproto::whatsapp as wa;
 
@@ -72,7 +72,7 @@ pub fn decrypt_poll_vote(
         .decrypt(nonce, payload)
         .map_err(|e| anyhow::anyhow!("poll vote decrypt failed: {e}"))?;
 
-    let vote = wa::message::PollVoteMessage::decode(plaintext.as_slice())?;
+    let vote = wa::message::PollVoteMessage::decode_from_slice(plaintext.as_slice())?;
     Ok(vote.selected_options)
 }
 
@@ -91,11 +91,9 @@ pub fn encrypt_poll_vote(
     let nonce = Nonce::from_slice(&iv);
     let aad = build_aad(poll_id, voter_jid);
 
-    let vote = wa::message::PollVoteMessage {
-        selected_options: selected_hashes.to_vec(),
-    };
-    let mut plaintext = Vec::new();
-    vote.encode(&mut plaintext)?;
+    let mut vote = wa::message::PollVoteMessage::default();
+    vote.selected_options = selected_hashes.to_vec();
+    let plaintext = vote.encode_to_vec();
 
     let payload = Payload {
         msg: &plaintext,
