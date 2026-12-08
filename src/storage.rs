@@ -1,168 +1,67 @@
-//! Lean rusqlite storage backend for whatsapp-rust.
+//! whatsrust's own SQLite tables: outbound queue, inbound history (search,
+//! media paths, transcripts), poll keys and labels.
 //!
-//! Implements all four `Backend` traits (SignalStore, AppSyncStore, ProtocolStore, DeviceStore)
-//! using raw rusqlite — no Diesel, no ORM, no migration framework.
+//! The Signal Protocol and device state (identity, sessions, pre-keys, app
+//! state, LID/PN mappings) is not kept here: it lives in upstream
+//! whatsapp-rust's own SQLite backend, in a separate file next to this one
+//! (see [`signal_db_path`]). [`Store::signal`] gives read access to it once the
+//! bridge has opened it.
 //!
-//! Design advantages over upstream (Diesel, 2370 lines) and ZeroClaw (rusqlite, 1347 lines):
-//!   - Single-device only (no device_id column) — halves query complexity
-//!   - One Mutex<Connection> + spawn_blocking — no semaphore needed
-//!   - WAL mode + NORMAL sync — fast writes, no corruption risk
-//!   - CREATE TABLE IF NOT EXISTS — no migration framework
-//!   - serde_json only for opaque types (HashState) — everything else is columns
+//!   - One Mutex<Connection> + spawn_blocking
+//!   - WAL mode + NORMAL sync
+//!   - Schema versioned with `PRAGMA user_version` (see `run_schema_migrations`)
 
+use std::fmt;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use async_trait::async_trait;
-use prost::Message as ProstMessage;
 use rusqlite::{params, Connection, OptionalExtension};
-use wacore::appstate::hash::HashState;
-use wacore::appstate::processor::AppStateMutationMAC;
-use wacore::libsignal::protocol::{KeyPair, PrivateKey, PublicKey};
-use wacore::store::device::DEVICE_PROPS;
-use wacore::store::error::{db_err, Result, StoreError};
-use wacore::store::traits::*;
-use wacore::store::Device;
-use wacore_binary::jid::Jid;
-use waproto::whatsapp as wa;
+use wacore::store::traits::{LidPnMappingEntry, ProtocolStore};
+use whatsapp_rust::store::SqliteStore;
+
+/// Errors from whatsrust's own tables.
+#[derive(Debug)]
+pub enum StoreError {
+    Database(String),
+    Serialization(String),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::Database(e) => write!(f, "database error: {e}"),
+            StoreError::Serialization(e) => write!(f, "serialization error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+fn db_err<E: fmt::Display>(e: E) -> StoreError {
+    StoreError::Database(e.to_string())
+}
+
+/// Path of the upstream whatsapp-rust SQLite store (Signal/device state) that
+/// belongs to the whatsrust database at `db_path`: `whatsapp.db` →
+/// `whatsapp.signal.db`, in the same directory.
+pub fn signal_db_path(db_path: &Path) -> PathBuf {
+    let stem = db_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("whatsapp");
+    db_path.with_file_name(format!("{stem}.signal.db"))
+}
 
 // ---------------------------------------------------------------------------
-// Schema — 15 tables, no device_id column (single-device design)
+// Schema (whatsrust tables only)
 // ---------------------------------------------------------------------------
 
 const SCHEMA: &str = "
--- Device identity & crypto keys
-CREATE TABLE IF NOT EXISTS device (
-    id INTEGER PRIMARY KEY,
-    pn TEXT NOT NULL DEFAULT '',
-    lid TEXT NOT NULL DEFAULT '',
-    registration_id INTEGER NOT NULL DEFAULT 0,
-    noise_key BLOB NOT NULL DEFAULT x'',
-    identity_key BLOB NOT NULL DEFAULT x'',
-    signed_pre_key BLOB NOT NULL DEFAULT x'',
-    signed_pre_key_id INTEGER NOT NULL DEFAULT 0,
-    signed_pre_key_signature BLOB NOT NULL DEFAULT x'',
-    adv_secret_key BLOB NOT NULL DEFAULT x'',
-    account BLOB,
-    push_name TEXT NOT NULL DEFAULT '',
-    app_version_primary INTEGER NOT NULL DEFAULT 0,
-    app_version_secondary INTEGER NOT NULL DEFAULT 0,
-    app_version_tertiary INTEGER NOT NULL DEFAULT 0,
-    app_version_last_fetched_ms INTEGER NOT NULL DEFAULT 0,
-    edge_routing_info BLOB,
-    props_hash TEXT,
-    next_pre_key_id INTEGER NOT NULL DEFAULT 0,
-    nct_salt BLOB
-);
-
--- Signal Protocol: identity keys
-CREATE TABLE IF NOT EXISTS identities (
-    address TEXT PRIMARY KEY,
-    key BLOB NOT NULL
-);
-
--- Signal Protocol: sessions
-CREATE TABLE IF NOT EXISTS sessions (
-    address TEXT PRIMARY KEY,
-    record BLOB NOT NULL
-);
-
--- Signal Protocol: pre-keys
-CREATE TABLE IF NOT EXISTS prekeys (
-    id INTEGER PRIMARY KEY,
-    key BLOB NOT NULL,
-    uploaded INTEGER NOT NULL DEFAULT 0
-);
-
--- Signal Protocol: signed pre-keys
-CREATE TABLE IF NOT EXISTS signed_prekeys (
-    id INTEGER PRIMARY KEY,
-    record BLOB NOT NULL
-);
-
--- Signal Protocol: sender keys (group messaging)
-CREATE TABLE IF NOT EXISTS sender_keys (
-    address TEXT PRIMARY KEY,
-    record BLOB NOT NULL
-);
-
--- App state sync keys
-CREATE TABLE IF NOT EXISTS app_state_keys (
-    key_id BLOB PRIMARY KEY,
-    key_data BLOB NOT NULL,
-    fingerprint BLOB NOT NULL DEFAULT x'',
-    timestamp INTEGER NOT NULL DEFAULT 0
-);
-
--- App state versions (HashState serialized as JSON)
-CREATE TABLE IF NOT EXISTS app_state_versions (
-    name TEXT PRIMARY KEY,
-    state_data BLOB NOT NULL
-);
-
--- App state mutation MACs
-CREATE TABLE IF NOT EXISTS app_state_mutation_macs (
-    name TEXT NOT NULL,
-    index_mac BLOB NOT NULL,
-    version INTEGER NOT NULL,
-    value_mac BLOB NOT NULL,
-    PRIMARY KEY (name, index_mac)
-);
-
--- Per-device sender key tracking (replaces skdm_recipients)
-CREATE TABLE IF NOT EXISTS sender_key_devices (
-    group_jid TEXT NOT NULL,
-    device_jid TEXT NOT NULL,
-    needs_sender_key INTEGER NOT NULL DEFAULT 1,
-    PRIMARY KEY (group_jid, device_jid)
-);
-
--- Sent message store for retry handling
-CREATE TABLE IF NOT EXISTS sent_messages (
-    chat_jid TEXT NOT NULL,
-    message_id TEXT NOT NULL,
-    message_bytes BLOB NOT NULL,
-    timestamp INTEGER NOT NULL,
-    PRIMARY KEY (chat_jid, message_id)
-);
-
--- LID (Linked Identity) to phone number mapping
-CREATE TABLE IF NOT EXISTS lid_pn_mapping (
-    lid TEXT PRIMARY KEY,
-    phone_number TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    learning_source TEXT NOT NULL
-);
-
--- Base keys for replay/collision detection
-CREATE TABLE IF NOT EXISTS base_keys (
-    address TEXT NOT NULL,
-    message_id TEXT NOT NULL,
-    base_key BLOB NOT NULL,
-    PRIMARY KEY (address, message_id)
-);
-
--- Device registry (multi-device awareness per contact)
-CREATE TABLE IF NOT EXISTS device_registry (
-    user_id TEXT PRIMARY KEY,
-    devices_json TEXT NOT NULL,
-    timestamp INTEGER NOT NULL,
-    phash TEXT
-);
-
--- Trusted contact privacy tokens
-CREATE TABLE IF NOT EXISTS tc_tokens (
-    jid TEXT PRIMARY KEY,
-    token BLOB NOT NULL,
-    token_timestamp INTEGER NOT NULL,
-    sender_timestamp INTEGER
-);
-
 -- Persistent outbound job queue (crash-safe, typed operations)
 CREATE TABLE IF NOT EXISTS outbound_queue (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -223,8 +122,6 @@ CREATE TABLE IF NOT EXISTS chat_labels (
 );
 
 -- Indexes for non-PK lookups
-CREATE INDEX IF NOT EXISTS idx_lid_pn_phone ON lid_pn_mapping(phone_number);
-CREATE INDEX IF NOT EXISTS idx_tc_tokens_ts ON tc_tokens(token_timestamp);
 CREATE INDEX IF NOT EXISTS idx_outbound_status ON outbound_queue(status, retry_after, id);
 CREATE INDEX IF NOT EXISTS idx_outbound_wa_id ON outbound_queue(wa_message_id);
 CREATE INDEX IF NOT EXISTS idx_inbound_chat_ts ON inbound_messages(chat_jid, timestamp);
@@ -232,7 +129,8 @@ CREATE INDEX IF NOT EXISTS idx_inbound_msg_id ON inbound_messages(message_id);
 CREATE INDEX IF NOT EXISTS idx_chat_labels_jid ON chat_labels(chat_jid);
 ";
 
-const CURRENT_SCHEMA_VERSION: i64 = 11;
+
+const CURRENT_SCHEMA_VERSION: i64 = 12;
 
 #[cfg(unix)]
 fn secure_backup_permissions(path: &Path) -> Result<()> {
@@ -260,6 +158,10 @@ fn secure_backup_permissions(_path: &Path) -> Result<()> {
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    /// Path of the upstream Signal/device store, see [`signal_db_path`].
+    signal_path: PathBuf,
+    /// The upstream Signal/device store, opened by [`Store::open_signal`].
+    signal: Arc<OnceLock<SqliteStore>>,
 }
 
 /// A row from the inbound message history table.
@@ -321,6 +223,8 @@ impl Store {
         run_schema_migrations(&conn, schema_version)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            signal_path: signal_db_path(path),
+            signal: Arc::new(OnceLock::new()),
         })
     }
 
@@ -350,14 +254,59 @@ impl Store {
         Ok(())
     }
 
-    /// Clear stored device credentials (used after LoggedOut to trigger re-pairing on reconnect).
+    // -----------------------------------------------------------------------
+    // Upstream Signal/device store (whatsapp-rust's SQLite backend)
+    // -----------------------------------------------------------------------
+
+    /// Path of the upstream Signal/device store file.
+    pub fn signal_path(&self) -> &Path {
+        &self.signal_path
+    }
+
+    /// Open the upstream Signal/device store (once) and return a handle to it.
+    /// This is the backend handed to the WhatsApp client.
+    pub async fn open_signal(&self) -> Result<SqliteStore> {
+        if let Some(store) = self.signal.get() {
+            return Ok(store.clone());
+        }
+        let url = self.signal_path.to_string_lossy().into_owned();
+        let store = SqliteStore::open(&url).await.map_err(db_err)?;
+        // A concurrent caller may have won the race; keep the first handle.
+        let _ = self.signal.set(store);
+        Ok(self.signal.get().expect("signal store just set").clone())
+    }
+
+    /// The upstream Signal/device store, if it has been opened.
+    pub fn signal(&self) -> Option<&SqliteStore> {
+        self.signal.get()
+    }
+
+    /// Forget the paired device after a logout: purge its Signal/device state and
+    /// recreate it with fresh keys, so the next connection shows a QR code.
+    /// Call it only when no client is running on the store.
     pub async fn clear_device(&self) -> Result<()> {
-        self.run(|c| {
-            c.execute("DELETE FROM device WHERE id = 1", [])
-                .map(|_| ())
-                .map_err(db_err)
-        })
-        .await
+        let store = self.open_signal().await?;
+        let database = store.database();
+        if database.device_exists(store.device_id()).await.map_err(db_err)? {
+            database.reset_device(store.device_id()).await.map_err(db_err)?;
+        }
+        Ok(())
+    }
+
+    /// LID → phone number mapping learned by the WhatsApp client (bare LID user).
+    pub async fn get_lid_mapping(&self, lid: &str) -> Result<Option<LidPnMappingEntry>> {
+        match self.signal() {
+            Some(s) => s.get_lid_mapping(lid).await.map_err(db_err),
+            None => Ok(None),
+        }
+    }
+
+    /// Phone number → LID mapping learned by the WhatsApp client (bare phone user).
+    pub async fn get_pn_mapping(&self, phone: &str) -> Result<Option<LidPnMappingEntry>> {
+        match self.signal() {
+            Some(s) => s.get_pn_mapping(phone).await.map_err(db_err),
+            None => Ok(None),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -775,28 +724,31 @@ impl Store {
         self.snapshot_db(&dest_path)?;
         secure_backup_permissions(&dest_path)?;
 
-        // Rotate: list backups, sort by name, delete oldest if over limit
-        if let Ok(entries) = std::fs::read_dir(backup_dir) {
-            let mut backups: Vec<PathBuf> = entries
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .map(|n| n.starts_with("whatsapp_backup_") && n.ends_with(".db"))
-                        .unwrap_or(false)
-                })
-                .collect();
-            backups.sort();
-            while backups.len() > max_backups {
-                if let Some(oldest) = backups.first() {
-                    let _ = std::fs::remove_file(oldest);
-                }
-                backups.remove(0);
-            }
+        // The upstream Signal/device store (keys and sessions) lives in its own file.
+        if self.signal_path.exists() {
+            let signal_dest = backup_dir.join(format!("whatsapp_signal_backup_{ts}.db"));
+            self.snapshot_signal_db(&signal_dest)?;
+            secure_backup_permissions(&signal_dest)?;
         }
 
+        rotate_backups(backup_dir, "whatsapp_backup_", max_backups);
+        rotate_backups(backup_dir, "whatsapp_signal_backup_", max_backups);
+
         Ok(dest_path)
+    }
+
+    /// Hot backup of the upstream Signal/device store file (SQLite backup API on
+    /// a separate read-only connection; safe while the client writes to it).
+    pub fn snapshot_signal_db(&self, dest_path: &Path) -> Result<()> {
+        let src = Connection::open_with_flags(&self.signal_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(db_err)?;
+        src.busy_timeout(std::time::Duration::from_secs(5)).map_err(db_err)?;
+        let mut dest = Connection::open(dest_path).map_err(db_err)?;
+        let backup = rusqlite::backup::Backup::new(&src, &mut dest).map_err(db_err)?;
+        backup
+            .run_to_completion(100, std::time::Duration::from_millis(10), None)
+            .map_err(db_err)?;
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -1115,49 +1067,8 @@ fn run_schema_migrations(conn: &Connection, from_version: i64) -> Result<()> {
             ).map_err(db_err)?;
         }
 
-        if from_version < 7 {
-            // v6→v7: wa-rs v0.5.0 — new ProtocolStore tables + device columns.
-            // Replace skdm_recipients with sender_key_devices.
-            conn.execute_batch(
-                "DROP TABLE IF EXISTS skdm_recipients;
-                 DROP TABLE IF EXISTS sender_key_status;
-
-                 CREATE TABLE IF NOT EXISTS sender_key_devices (
-                     group_jid TEXT NOT NULL,
-                     device_jid TEXT NOT NULL,
-                     needs_sender_key INTEGER NOT NULL DEFAULT 1,
-                     PRIMARY KEY (group_jid, device_jid)
-                 );
-
-                 CREATE TABLE IF NOT EXISTS sent_messages (
-                     chat_jid TEXT NOT NULL,
-                     message_id TEXT NOT NULL,
-                     message_bytes BLOB NOT NULL,
-                     timestamp INTEGER NOT NULL,
-                     PRIMARY KEY (chat_jid, message_id)
-                 );"
-            ).map_err(db_err)?;
-
-            // Add new device columns (idempotent check).
-            let add_dev_col = |col: &str, def: &str| -> std::result::Result<(), StoreError> {
-                let exists: bool = conn
-                    .prepare(&format!(
-                        "SELECT COUNT(*) FROM pragma_table_info('device') WHERE name='{col}'"
-                    ))
-                    .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)))
-                    .unwrap_or(0)
-                    > 0;
-                if !exists {
-                    conn.execute_batch(&format!(
-                        "ALTER TABLE device ADD COLUMN {col} {def};"
-                    ))
-                    .map_err(db_err)?;
-                }
-                Ok(())
-            };
-            add_dev_col("next_pre_key_id", "INTEGER NOT NULL DEFAULT 0")?;
-            add_dev_col("nct_salt", "BLOB")?;
-        }
+        // v6→v7 changed the Signal/device tables (wa-rs v0.5.0). Those are no
+        // longer managed here (see v12), so there is nothing left to do.
 
         if from_version < 8 {
             let col_exists: bool = conn
@@ -1211,6 +1122,13 @@ fn run_schema_migrations(conn: &Connection, from_version: i64) -> Result<()> {
             }
         }
 
+        // v12: the Signal Protocol and device state moved to upstream whatsapp-rust's own
+        // SQLite store, in a separate file (`<name>.signal.db`, see `signal_db_path`); the
+        // device is paired again. The old tables (device, identities, sessions, prekeys,
+        // signed_prekeys, sender_keys, app_state_*, sender_key_devices, sent_messages,
+        // lid_pn_mapping, base_keys, device_registry, tc_tokens) are left untouched in
+        // databases that have them and are no longer read; new databases do not create them.
+
         conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
             .map_err(db_err)?;
         Ok(())
@@ -1232,27 +1150,6 @@ fn run_schema_migrations(conn: &Connection, from_version: i64) -> Result<()> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn serialize_keypair(kp: &KeyPair) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(64);
-    buf.extend_from_slice(kp.private_key.serialize());
-    buf.extend_from_slice(kp.public_key.public_key_bytes());
-    buf
-}
-
-fn deserialize_keypair(bytes: &[u8]) -> Result<KeyPair> {
-    if bytes.len() != 64 {
-        return Err(StoreError::Serialization(format!(
-            "keypair: expected 64 bytes, got {}",
-            bytes.len()
-        )));
-    }
-    let private = PrivateKey::deserialize(&bytes[..32])
-        .map_err(|e| StoreError::Serialization(e.to_string()))?;
-    let public = PublicKey::from_djb_public_key_bytes(&bytes[32..])
-        .map_err(|e| StoreError::Serialization(e.to_string()))?;
-    Ok(KeyPair::new(public, private))
-}
-
 pub(crate) fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1260,1002 +1157,26 @@ pub(crate) fn now_secs() -> i64 {
         .as_secs() as i64
 }
 
-/// Save a Device to the database (shared by DeviceStore::save and ::create).
-fn save_device_to_db(conn: &Connection, device: &Device) -> Result<()> {
-    let pn = device
-        .pn
-        .as_ref()
-        .map(|j| j.to_string())
-        .unwrap_or_default();
-    let lid = device
-        .lid
-        .as_ref()
-        .map(|j| j.to_string())
-        .unwrap_or_default();
-    let noise = serialize_keypair(&device.noise_key);
-    let identity = serialize_keypair(&device.identity_key);
-    let spk = serialize_keypair(&device.signed_pre_key);
-    let account = device.account.as_ref().map(|a| a.encode_to_vec());
-
-    conn.execute(
-        "INSERT INTO device (id, pn, lid, registration_id, noise_key, identity_key,
-         signed_pre_key, signed_pre_key_id, signed_pre_key_signature, adv_secret_key,
-         account, push_name, app_version_primary, app_version_secondary,
-         app_version_tertiary, app_version_last_fetched_ms, edge_routing_info, props_hash,
-         next_pre_key_id, nct_salt)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-         ON CONFLICT(id) DO UPDATE SET
-            pn=excluded.pn, lid=excluded.lid, registration_id=excluded.registration_id,
-            noise_key=excluded.noise_key, identity_key=excluded.identity_key,
-            signed_pre_key=excluded.signed_pre_key, signed_pre_key_id=excluded.signed_pre_key_id,
-            signed_pre_key_signature=excluded.signed_pre_key_signature,
-            adv_secret_key=excluded.adv_secret_key, account=excluded.account,
-            push_name=excluded.push_name,
-            app_version_primary=excluded.app_version_primary,
-            app_version_secondary=excluded.app_version_secondary,
-            app_version_tertiary=excluded.app_version_tertiary,
-            app_version_last_fetched_ms=excluded.app_version_last_fetched_ms,
-            edge_routing_info=excluded.edge_routing_info,
-            props_hash=excluded.props_hash,
-            next_pre_key_id=excluded.next_pre_key_id,
-            nct_salt=excluded.nct_salt",
-        params![
-            pn,
-            lid,
-            device.registration_id as i64,
-            noise,
-            identity,
-            spk,
-            device.signed_pre_key_id as i64,
-            device.signed_pre_key_signature,
-            device.adv_secret_key,
-            account,
-            device.push_name,
-            device.app_version_primary as i64,
-            device.app_version_secondary as i64,
-            device.app_version_tertiary as i64,
-            device.app_version_last_fetched_ms,
-            device.edge_routing_info,
-            device.props_hash,
-            device.next_pre_key_id as i64,
-            device.nct_salt,
-        ],
-    )
-    .map_err(db_err)?;
-    Ok(())
-}
-
-/// Load a Device from the database.
-fn load_device_from_db(conn: &Connection) -> Result<Option<Device>> {
-    let row = conn
-        .query_row(
-            "SELECT pn, lid, registration_id, noise_key, identity_key, signed_pre_key,
-             signed_pre_key_id, signed_pre_key_signature, adv_secret_key, account,
-             push_name, app_version_primary, app_version_secondary, app_version_tertiary,
-             app_version_last_fetched_ms, edge_routing_info, props_hash,
-             next_pre_key_id, nct_salt
-             FROM device WHERE id = 1",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, Vec<u8>>(3)?,
-                    row.get::<_, Vec<u8>>(4)?,
-                    row.get::<_, Vec<u8>>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, Vec<u8>>(7)?,
-                    row.get::<_, Vec<u8>>(8)?,
-                    row.get::<_, Option<Vec<u8>>>(9)?,
-                    row.get::<_, String>(10)?,
-                    row.get::<_, i64>(11)?,
-                    row.get::<_, i64>(12)?,
-                    row.get::<_, i64>(13)?,
-                    row.get::<_, i64>(14)?,
-                    row.get::<_, Option<Vec<u8>>>(15)?,
-                    row.get::<_, Option<String>>(16)?,
-                    row.get::<_, i64>(17)?,
-                    row.get::<_, Option<Vec<u8>>>(18)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(db_err)?;
-
-    let Some((
-        pn_s,
-        lid_s,
-        reg_id,
-        noise_b,
-        ident_b,
-        spk_b,
-        spk_id,
-        spk_sig,
-        adv,
-        account_b,
-        push_name,
-        v1,
-        v2,
-        v3,
-        v_ts,
-        eri,
-        ph,
-        npk_id_raw,
-        nct_raw,
-    )) = row
-    else {
-        return Ok(None);
+/// Keep at most `max` files in `dir` whose names start with `prefix` and end
+/// with `.db`, deleting the oldest (names carry a sortable timestamp).
+fn rotate_backups(dir: &Path, prefix: &str, max: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
     };
-
-    let to_u32 = |v: i64, field: &str| -> Result<u32> {
-        u32::try_from(v)
-            .map_err(|_| StoreError::Serialization(format!("{field}: value {v} out of u32 range")))
-    };
-    let to_fixed = |v: Vec<u8>, field: &str, expected: usize| -> Result<Vec<u8>> {
-        if v.len() == expected {
-            Ok(v)
-        } else {
-            Err(StoreError::Serialization(format!(
-                "{field}: expected {expected} bytes, got {}",
-                v.len()
-            )))
-        }
-    };
-    let npk_id = to_u32(npk_id_raw, "next_pre_key_id")?;
-    let nct = nct_raw;
-
-    Ok(Some(Device {
-        pn: if pn_s.is_empty() {
-            None
-        } else {
-            Jid::from_str(&pn_s).ok()
-        },
-        lid: if lid_s.is_empty() {
-            None
-        } else {
-            Jid::from_str(&lid_s).ok()
-        },
-        registration_id: to_u32(reg_id, "registration_id")?,
-        noise_key: deserialize_keypair(&noise_b)?,
-        identity_key: deserialize_keypair(&ident_b)?,
-        signed_pre_key: deserialize_keypair(&spk_b)?,
-        signed_pre_key_id: to_u32(spk_id, "signed_pre_key_id")?,
-        signed_pre_key_signature: {
-            let bytes = to_fixed(spk_sig, "signed_pre_key_signature", 64)?;
-            let mut fixed = [0u8; 64];
-            fixed.copy_from_slice(&bytes);
-            fixed
-        },
-        adv_secret_key: {
-            let bytes = to_fixed(adv, "adv_secret_key", 32)?;
-            let mut fixed = [0u8; 32];
-            fixed.copy_from_slice(&bytes);
-            fixed
-        },
-        account: account_b
-            .map(|b| wa::AdvSignedDeviceIdentity::decode(b.as_slice()))
-            .transpose()
-            .map_err(|e| StoreError::Serialization(e.to_string()))?,
-        push_name,
-        app_version_primary: to_u32(v1, "app_version_primary")?,
-        app_version_secondary: to_u32(v2, "app_version_secondary")?,
-        app_version_tertiary: to_u32(v3, "app_version_tertiary")?,
-        app_version_last_fetched_ms: v_ts,
-        device_props: DEVICE_PROPS.clone(),
-        edge_routing_info: eri,
-        props_hash: ph,
-        next_pre_key_id: npk_id,
-        nct_salt: nct,
-        nct_salt_sync_seen: false,
-    }))
-}
-
-// ===========================================================================
-// SignalStore — identity keys, sessions, pre-keys, sender keys
-// ===========================================================================
-
-#[async_trait]
-impl SignalStore for Store {
-    async fn put_identity(&self, address: &str, key: [u8; 32]) -> Result<()> {
-        let addr = address.to_owned();
-        self.run(move |c| {
-            c.execute(
-                "INSERT INTO identities (address, key) VALUES (?1, ?2)
-                 ON CONFLICT(address) DO UPDATE SET key = excluded.key",
-                params![addr, key.as_slice()],
-            )
-            .map_err(db_err)?;
-            Ok(())
+    let mut backups: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with(prefix) && n.ends_with(".db"))
+                .unwrap_or(false)
         })
-        .await
-    }
-
-    async fn load_identity(&self, address: &str) -> Result<Option<Vec<u8>>> {
-        let addr = address.to_owned();
-        self.run(move |c| {
-            c.query_row(
-                "SELECT key FROM identities WHERE address = ?1",
-                params![addr],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)
-        })
-        .await
-    }
-
-    async fn delete_identity(&self, address: &str) -> Result<()> {
-        let addr = address.to_owned();
-        self.run(move |c| {
-            c.execute("DELETE FROM identities WHERE address = ?1", params![addr])
-                .map_err(db_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn get_session(&self, address: &str) -> Result<Option<Vec<u8>>> {
-        let addr = address.to_owned();
-        self.run(move |c| {
-            c.query_row(
-                "SELECT record FROM sessions WHERE address = ?1",
-                params![addr],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)
-        })
-        .await
-    }
-
-    async fn put_session(&self, address: &str, session: &[u8]) -> Result<()> {
-        let addr = address.to_owned();
-        let data = session.to_vec();
-        self.run(move |c| {
-            c.execute(
-                "INSERT INTO sessions (address, record) VALUES (?1, ?2)
-                 ON CONFLICT(address) DO UPDATE SET record = excluded.record",
-                params![addr, data],
-            )
-            .map_err(db_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn delete_session(&self, address: &str) -> Result<()> {
-        let addr = address.to_owned();
-        self.run(move |c| {
-            c.execute("DELETE FROM sessions WHERE address = ?1", params![addr])
-                .map_err(db_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn store_prekey(&self, id: u32, record: &[u8], uploaded: bool) -> Result<()> {
-        let data = record.to_vec();
-        self.run(move |c| {
-            c.execute(
-                "INSERT INTO prekeys (id, key, uploaded) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET key = excluded.key, uploaded = excluded.uploaded",
-                params![id, data, uploaded],
-            )
-            .map_err(db_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn load_prekey(&self, id: u32) -> Result<Option<Vec<u8>>> {
-        self.run(move |c| {
-            c.query_row(
-                "SELECT key FROM prekeys WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)
-        })
-        .await
-    }
-
-    async fn remove_prekey(&self, id: u32) -> Result<()> {
-        self.run(move |c| {
-            c.execute("DELETE FROM prekeys WHERE id = ?1", params![id])
-                .map_err(db_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn store_signed_prekey(&self, id: u32, record: &[u8]) -> Result<()> {
-        let data = record.to_vec();
-        self.run(move |c| {
-            c.execute(
-                "INSERT INTO signed_prekeys (id, record) VALUES (?1, ?2)
-                 ON CONFLICT(id) DO UPDATE SET record = excluded.record",
-                params![id, data],
-            )
-            .map_err(db_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn load_signed_prekey(&self, id: u32) -> Result<Option<Vec<u8>>> {
-        self.run(move |c| {
-            c.query_row(
-                "SELECT record FROM signed_prekeys WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)
-        })
-        .await
-    }
-
-    async fn load_all_signed_prekeys(&self) -> Result<Vec<(u32, Vec<u8>)>> {
-        self.run(|c| {
-            let mut stmt = c
-                .prepare("SELECT id, record FROM signed_prekeys")
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((row.get::<_, u32>(0)?, row.get::<_, Vec<u8>>(1)?))
-                })
-                .map_err(db_err)?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(db_err)?);
-            }
-            Ok(out)
-        })
-        .await
-    }
-
-    async fn remove_signed_prekey(&self, id: u32) -> Result<()> {
-        self.run(move |c| {
-            c.execute("DELETE FROM signed_prekeys WHERE id = ?1", params![id])
-                .map_err(db_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn get_max_prekey_id(&self) -> Result<u32> {
-        self.run(|c| {
-            let id: Option<u32> = c
-                .query_row("SELECT MAX(id) FROM prekeys", [], |r| r.get(0))
-                .optional()
-                .map_err(db_err)?
-                .flatten();
-            Ok(id.unwrap_or(0))
-        })
-        .await
-    }
-
-    async fn put_sender_key(&self, address: &str, record: &[u8]) -> Result<()> {
-        let addr = address.to_owned();
-        let data = record.to_vec();
-        self.run(move |c| {
-            c.execute(
-                "INSERT INTO sender_keys (address, record) VALUES (?1, ?2)
-                 ON CONFLICT(address) DO UPDATE SET record = excluded.record",
-                params![addr, data],
-            )
-            .map_err(db_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn get_sender_key(&self, address: &str) -> Result<Option<Vec<u8>>> {
-        let addr = address.to_owned();
-        self.run(move |c| {
-            c.query_row(
-                "SELECT record FROM sender_keys WHERE address = ?1",
-                params![addr],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)
-        })
-        .await
-    }
-
-    async fn delete_sender_key(&self, address: &str) -> Result<()> {
-        let addr = address.to_owned();
-        self.run(move |c| {
-            c.execute("DELETE FROM sender_keys WHERE address = ?1", params![addr])
-                .map_err(db_err)?;
-            Ok(())
-        })
-        .await
-    }
-}
-
-// ===========================================================================
-// AppSyncStore — app state keys, versions, mutation MACs
-// ===========================================================================
-
-#[async_trait]
-impl AppSyncStore for Store {
-    async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>> {
-        let kid = key_id.to_vec();
-        self.run(move |c| {
-            c.query_row(
-                "SELECT key_data, fingerprint, timestamp FROM app_state_keys WHERE key_id = ?1",
-                params![kid],
-                |row| {
-                    Ok(AppStateSyncKey {
-                        key_data: row.get(0)?,
-                        fingerprint: row.get(1)?,
-                        timestamp: row.get(2)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(db_err)
-        })
-        .await
-    }
-
-    async fn set_sync_key(&self, key_id: &[u8], key: AppStateSyncKey) -> Result<()> {
-        let kid = key_id.to_vec();
-        self.run(move |c| {
-            c.execute(
-                "INSERT INTO app_state_keys (key_id, key_data, fingerprint, timestamp)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(key_id) DO UPDATE SET
-                    key_data=excluded.key_data, fingerprint=excluded.fingerprint,
-                    timestamp=excluded.timestamp",
-                params![kid, key.key_data, key.fingerprint, key.timestamp],
-            )
-            .map_err(db_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn get_version(&self, name: &str) -> Result<HashState> {
-        let n = name.to_owned();
-        self.run(move |c| {
-            let opt: Option<Vec<u8>> = c
-                .query_row(
-                    "SELECT state_data FROM app_state_versions WHERE name = ?1",
-                    params![n],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(db_err)?;
-            match opt {
-                Some(data) => serde_json::from_slice(&data)
-                    .map_err(|e| StoreError::Serialization(e.to_string())),
-                None => Ok(HashState::default()),
-            }
-        })
-        .await
-    }
-
-    async fn set_version(&self, name: &str, state: HashState) -> Result<()> {
-        let n = name.to_owned();
-        let data =
-            serde_json::to_vec(&state).map_err(|e| StoreError::Serialization(e.to_string()))?;
-        self.run(move |c| {
-            c.execute(
-                "INSERT INTO app_state_versions (name, state_data) VALUES (?1, ?2)
-                 ON CONFLICT(name) DO UPDATE SET state_data = excluded.state_data",
-                params![n, data],
-            )
-            .map_err(db_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn put_mutation_macs(
-        &self,
-        name: &str,
-        version: u64,
-        mutations: &[AppStateMutationMAC],
-    ) -> Result<()> {
-        let n = name.to_owned();
-        let macs: Vec<(Vec<u8>, Vec<u8>)> = mutations
-            .iter()
-            .map(|m| (m.index_mac.clone(), m.value_mac.clone()))
-            .collect();
-        self.run(move |c| {
-            let tx = c.unchecked_transaction().map_err(db_err)?;
-            for (index_mac, value_mac) in &macs {
-                tx.execute(
-                    "INSERT INTO app_state_mutation_macs (name, index_mac, version, value_mac)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(name, index_mac) DO UPDATE SET
-                        version=excluded.version, value_mac=excluded.value_mac",
-                    params![n, index_mac, version as i64, value_mac],
-                )
-                .map_err(db_err)?;
-            }
-            tx.commit().map_err(db_err)
-        })
-        .await
-    }
-
-    async fn get_mutation_mac(&self, name: &str, index_mac: &[u8]) -> Result<Option<Vec<u8>>> {
-        let n = name.to_owned();
-        let im = index_mac.to_vec();
-        self.run(move |c| {
-            c.query_row(
-                "SELECT value_mac FROM app_state_mutation_macs
-                 WHERE name = ?1 AND index_mac = ?2",
-                params![n, im],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)
-        })
-        .await
-    }
-
-    async fn delete_mutation_macs(&self, name: &str, index_macs: &[Vec<u8>]) -> Result<()> {
-        let n = name.to_owned();
-        let macs = index_macs.to_vec();
-        self.run(move |c| {
-            let tx = c.unchecked_transaction().map_err(db_err)?;
-            for mac in &macs {
-                tx.execute(
-                    "DELETE FROM app_state_mutation_macs WHERE name = ?1 AND index_mac = ?2",
-                    params![n, mac],
-                )
-                .map_err(db_err)?;
-            }
-            tx.commit().map_err(db_err)
-        })
-        .await
-    }
-
-    async fn get_latest_sync_key_id(&self) -> Result<Option<Vec<u8>>> {
-        self.run(|c| {
-            c.query_row(
-                "SELECT key_id FROM app_state_keys ORDER BY rowid DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_err)
-        })
-        .await
-    }
-}
-
-// ===========================================================================
-// ProtocolStore — SKDM, LID mapping, base keys, device registry, tc tokens
-// ===========================================================================
-
-#[async_trait]
-impl ProtocolStore for Store {
-    async fn get_sender_key_devices(&self, group_jid: &str) -> Result<Vec<(String, bool)>> {
-        let gj = group_jid.to_owned();
-        self.run(move |c| {
-            let mut stmt = c
-                .prepare(
-                    "SELECT device_jid, needs_sender_key FROM sender_key_devices WHERE group_jid = ?1",
-                )
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map(params![gj], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
-                })
-                .map_err(db_err)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(db_err)
-        })
-        .await
-    }
-
-    async fn set_sender_key_status(&self, group_jid: &str, entries: &[(&str, bool)]) -> Result<()> {
-        let gj = group_jid.to_owned();
-        let owned: Vec<(String, bool)> = entries.iter().map(|(s, b)| (s.to_string(), *b)).collect();
-        self.run(move |c| {
-            let tx = c.unchecked_transaction().map_err(db_err)?;
-            for (device_jid, needs) in &owned {
-                tx.execute(
-                    "INSERT INTO sender_key_devices (group_jid, device_jid, needs_sender_key) VALUES (?1, ?2, ?3) \
-                     ON CONFLICT(group_jid, device_jid) DO UPDATE SET needs_sender_key = ?3",
-                    params![gj, device_jid, needs],
-                )
-                .map_err(db_err)?;
-            }
-            tx.commit().map_err(db_err)
-        })
-        .await
-    }
-
-    async fn clear_sender_key_devices(&self, group_jid: &str) -> Result<()> {
-        let gj = group_jid.to_owned();
-        self.run(move |c| {
-            c.execute(
-                "DELETE FROM sender_key_devices WHERE group_jid = ?1",
-                params![gj],
-            )
-            .map_err(db_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn get_lid_mapping(&self, lid: &str) -> Result<Option<LidPnMappingEntry>> {
-        let l = lid.to_owned();
-        self.run(move |c| {
-            c.query_row(
-                "SELECT lid, phone_number, created_at, updated_at, learning_source
-                 FROM lid_pn_mapping WHERE lid = ?1",
-                params![l],
-                |row| {
-                    Ok(LidPnMappingEntry {
-                        lid: row.get(0)?,
-                        phone_number: row.get(1)?,
-                        created_at: row.get(2)?,
-                        updated_at: row.get(3)?,
-                        learning_source: row.get(4)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(db_err)
-        })
-        .await
-    }
-
-    async fn get_pn_mapping(&self, phone: &str) -> Result<Option<LidPnMappingEntry>> {
-        let p = phone.to_owned();
-        self.run(move |c| {
-            c.query_row(
-                "SELECT lid, phone_number, created_at, updated_at, learning_source
-                 FROM lid_pn_mapping WHERE phone_number = ?1
-                 ORDER BY updated_at DESC LIMIT 1",
-                params![p],
-                |row| {
-                    Ok(LidPnMappingEntry {
-                        lid: row.get(0)?,
-                        phone_number: row.get(1)?,
-                        created_at: row.get(2)?,
-                        updated_at: row.get(3)?,
-                        learning_source: row.get(4)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(db_err)
-        })
-        .await
-    }
-
-    async fn put_lid_mapping(&self, entry: &LidPnMappingEntry) -> Result<()> {
-        let e = entry.clone();
-        self.run(move |c| {
-            c.execute(
-                "INSERT INTO lid_pn_mapping (lid, phone_number, created_at, updated_at, learning_source)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(lid) DO UPDATE SET
-                    phone_number=excluded.phone_number, updated_at=excluded.updated_at,
-                    learning_source=excluded.learning_source",
-                params![e.lid, e.phone_number, e.created_at, e.updated_at, e.learning_source],
-            )
-            .map_err(db_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn get_all_lid_mappings(&self) -> Result<Vec<LidPnMappingEntry>> {
-        self.run(|c| {
-            let mut stmt = c
-                .prepare(
-                    "SELECT lid, phone_number, created_at, updated_at, learning_source
-                     FROM lid_pn_mapping",
-                )
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok(LidPnMappingEntry {
-                        lid: row.get(0)?,
-                        phone_number: row.get(1)?,
-                        created_at: row.get(2)?,
-                        updated_at: row.get(3)?,
-                        learning_source: row.get(4)?,
-                    })
-                })
-                .map_err(db_err)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(db_err)
-        })
-        .await
-    }
-
-    async fn save_base_key(&self, address: &str, message_id: &str, base_key: &[u8]) -> Result<()> {
-        let addr = address.to_owned();
-        let mid = message_id.to_owned();
-        let bk = base_key.to_vec();
-        self.run(move |c| {
-            c.execute(
-                "INSERT INTO base_keys (address, message_id, base_key) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(address, message_id) DO UPDATE SET base_key = excluded.base_key",
-                params![addr, mid, bk],
-            )
-            .map_err(db_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn has_same_base_key(
-        &self,
-        address: &str,
-        message_id: &str,
-        current_base_key: &[u8],
-    ) -> Result<bool> {
-        let addr = address.to_owned();
-        let mid = message_id.to_owned();
-        let cbk = current_base_key.to_vec();
-        self.run(move |c| {
-            let stored: Option<Vec<u8>> = c
-                .query_row(
-                    "SELECT base_key FROM base_keys WHERE address = ?1 AND message_id = ?2",
-                    params![addr, mid],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(db_err)?;
-            Ok(stored.map_or(false, |s| s == cbk))
-        })
-        .await
-    }
-
-    async fn delete_base_key(&self, address: &str, message_id: &str) -> Result<()> {
-        let addr = address.to_owned();
-        let mid = message_id.to_owned();
-        self.run(move |c| {
-            c.execute(
-                "DELETE FROM base_keys WHERE address = ?1 AND message_id = ?2",
-                params![addr, mid],
-            )
-            .map_err(db_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn update_device_list(&self, record: DeviceListRecord) -> Result<()> {
-        let devices_json = serde_json::to_string(&record.devices)
-            .map_err(|e| StoreError::Serialization(e.to_string()))?;
-        self.run(move |c| {
-            c.execute(
-                "INSERT INTO device_registry (user_id, devices_json, timestamp, phash)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(user_id) DO UPDATE SET
-                    devices_json=excluded.devices_json, timestamp=excluded.timestamp,
-                    phash=excluded.phash",
-                params![record.user, devices_json, record.timestamp, record.phash],
-            )
-            .map_err(db_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn get_devices(&self, user: &str) -> Result<Option<DeviceListRecord>> {
-        let u = user.to_owned();
-        self.run(move |c| {
-            c.query_row(
-                "SELECT user_id, devices_json, timestamp, phash FROM device_registry
-                 WHERE user_id = ?1",
-                params![u],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(db_err)?
-            .map(|(user, dj, ts, ph)| {
-                let devices = serde_json::from_str(&dj)
-                    .map_err(|e| StoreError::Serialization(e.to_string()))?;
-                Ok(DeviceListRecord {
-                    user,
-                    devices,
-                    timestamp: ts,
-                    phash: ph,
-                })
-            })
-            .transpose()
-        })
-        .await
-    }
-
-    async fn store_sent_message(
-        &self,
-        chat_jid: &str,
-        message_id: &str,
-        payload: &[u8],
-    ) -> Result<()> {
-        let cj = chat_jid.to_owned();
-        let mid = message_id.to_owned();
-        let bytes = payload.to_vec();
-        let ts = now_secs();
-        self.run(move |c| {
-            c.execute(
-                "INSERT OR REPLACE INTO sent_messages (chat_jid, message_id, message_bytes, timestamp) VALUES (?1, ?2, ?3, ?4)",
-                params![cj, mid, bytes, ts],
-            )
-            .map_err(db_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn take_sent_message(&self, chat_jid: &str, message_id: &str) -> Result<Option<Vec<u8>>> {
-        let cj = chat_jid.to_owned();
-        let mid = message_id.to_owned();
-        self.run(move |c| {
-            let tx = c.unchecked_transaction().map_err(db_err)?;
-            let result: Option<Vec<u8>> = tx
-                .query_row(
-                    "SELECT message_bytes FROM sent_messages WHERE chat_jid = ?1 AND message_id = ?2",
-                    params![cj, mid],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(db_err)?;
-            if result.is_some() {
-                tx.execute(
-                    "DELETE FROM sent_messages WHERE chat_jid = ?1 AND message_id = ?2",
-                    params![cj, mid],
-                )
-                .map_err(db_err)?;
-            }
-            tx.commit().map_err(db_err)?;
-            Ok(result)
-        })
-        .await
-    }
-
-    async fn delete_expired_sent_messages(&self, cutoff_timestamp: i64) -> Result<u32> {
-        self.run(move |c| {
-            let count = c
-                .execute(
-                    "DELETE FROM sent_messages WHERE timestamp < ?1",
-                    params![cutoff_timestamp],
-                )
-                .map_err(db_err)?;
-            u32::try_from(count)
-                .map_err(|_| StoreError::Database(format!("delete count {count} out of u32 range")))
-        })
-        .await
-    }
-
-    async fn get_tc_token(&self, jid: &str) -> Result<Option<TcTokenEntry>> {
-        let j = jid.to_owned();
-        self.run(move |c| {
-            c.query_row(
-                "SELECT token, token_timestamp, sender_timestamp FROM tc_tokens WHERE jid = ?1",
-                params![j],
-                |row| {
-                    Ok(TcTokenEntry {
-                        token: row.get(0)?,
-                        token_timestamp: row.get(1)?,
-                        sender_timestamp: row.get(2)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(db_err)
-        })
-        .await
-    }
-
-    async fn put_tc_token(&self, jid: &str, entry: &TcTokenEntry) -> Result<()> {
-        let j = jid.to_owned();
-        let e = entry.clone();
-        self.run(move |c| {
-            c.execute(
-                "INSERT INTO tc_tokens (jid, token, token_timestamp, sender_timestamp)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(jid) DO UPDATE SET
-                    token=excluded.token, token_timestamp=excluded.token_timestamp,
-                    sender_timestamp=excluded.sender_timestamp",
-                params![j, e.token, e.token_timestamp, e.sender_timestamp],
-            )
-            .map_err(db_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn delete_tc_token(&self, jid: &str) -> Result<()> {
-        let j = jid.to_owned();
-        self.run(move |c| {
-            c.execute("DELETE FROM tc_tokens WHERE jid = ?1", params![j])
-                .map_err(db_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn get_all_tc_token_jids(&self) -> Result<Vec<String>> {
-        self.run(|c| {
-            let mut stmt = c.prepare("SELECT jid FROM tc_tokens").map_err(db_err)?;
-            let rows = stmt.query_map([], |row| row.get(0)).map_err(db_err)?;
-            rows.collect::<std::result::Result<_, _>>().map_err(db_err)
-        })
-        .await
-    }
-
-    async fn delete_expired_tc_tokens(&self, cutoff_timestamp: i64) -> Result<u32> {
-        self.run(move |c| {
-            let count = c
-                .execute(
-                    "DELETE FROM tc_tokens WHERE token_timestamp < ?1",
-                    params![cutoff_timestamp],
-                )
-                .map_err(db_err)?;
-            u32::try_from(count)
-                .map_err(|_| StoreError::Database(format!("delete count {count} out of u32 range")))
-        })
-        .await
-    }
-}
-
-// ===========================================================================
-// DeviceStore — device persistence
-// ===========================================================================
-
-#[async_trait]
-impl DeviceStore for Store {
-    async fn save(&self, device: &Device) -> Result<()> {
-        let d = device.clone();
-        self.run(move |c| save_device_to_db(c, &d)).await
-    }
-
-    async fn load(&self) -> Result<Option<Device>> {
-        self.run(load_device_from_db).await
-    }
-
-    async fn exists(&self) -> Result<bool> {
-        self.run(|c| {
-            let count: i64 = c
-                .query_row("SELECT COUNT(*) FROM device WHERE id = 1", [], |row| {
-                    row.get(0)
-                })
-                .map_err(db_err)?;
-            Ok(count > 0)
-        })
-        .await
-    }
-
-    async fn create(&self) -> Result<i32> {
-        self.run(|c| {
-            // Guard: never overwrite an existing device (would rotate identity keys)
-            let count: i64 = c
-                .query_row("SELECT COUNT(*) FROM device WHERE id = 1", [], |row| {
-                    row.get(0)
-                })
-                .map_err(db_err)?;
-            if count > 0 {
-                return Ok(1); // Already exists — no-op
-            }
-            let device = Device::new();
-            save_device_to_db(c, &device)?;
-            Ok(1)
-        })
-        .await
+        .collect();
+    backups.sort();
+    while backups.len() > max {
+        let oldest = backups.remove(0);
+        let _ = std::fs::remove_file(oldest);
     }
 }
 
@@ -2288,6 +1209,59 @@ mod tests {
         let rows = store.search_inbound(None, Some("provas"), 10, None).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].transcript.as_deref(), Some("as provas são dia 15"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_signal_db_path_is_next_to_the_db() {
+        let p = signal_db_path(Path::new("/data/whatsapp.db"));
+        assert_eq!(p, Path::new("/data/whatsapp.signal.db"));
+        let p = signal_db_path(Path::new("bridge.db"));
+        assert_eq!(p, Path::new("bridge.signal.db"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_signal_store_opens_resets_and_is_backed_up() {
+        let root = unique_test_dir("signal");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::new(&root.join("whatsapp.db")).unwrap();
+        assert!(store.signal().is_none());
+        // No mapping is known before the Signal store is open, or on a new one.
+        assert!(store.get_lid_mapping("100000000000001").await.unwrap().is_none());
+
+        store.open_signal().await.unwrap();
+        assert!(store.signal_path().exists());
+        assert!(store.get_pn_mapping("5511999999999").await.unwrap().is_none());
+        // Resetting a store that was never paired is a no-op, not an error.
+        store.clear_device().await.unwrap();
+
+        let backup_dir = root.join("backups");
+        store.perform_backup(&backup_dir, 3).unwrap();
+        let names: Vec<String> = std::fs::read_dir(&backup_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|n| n.starts_with("whatsapp_backup_")), "{names:?}");
+        assert!(names.iter().any(|n| n.starts_with("whatsapp_signal_backup_")), "{names:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_rotate_backups_keeps_newest() {
+        let root = unique_test_dir("rotate");
+        std::fs::create_dir_all(&root).unwrap();
+        for ts in [1, 2, 3, 4] {
+            std::fs::write(root.join(format!("whatsapp_backup_{ts}.db")), b"x").unwrap();
+            std::fs::write(root.join(format!("whatsapp_signal_backup_{ts}.db")), b"x").unwrap();
+        }
+        rotate_backups(&root, "whatsapp_backup_", 2);
+        assert!(!root.join("whatsapp_backup_1.db").exists());
+        assert!(!root.join("whatsapp_backup_2.db").exists());
+        assert!(root.join("whatsapp_backup_4.db").exists());
+        // Other prefixes are left alone.
+        assert!(root.join("whatsapp_signal_backup_1.db").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }
