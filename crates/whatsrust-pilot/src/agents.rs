@@ -19,6 +19,10 @@ const AGY_READ_ONLY: &str = "Tools for this task: use list_dir, find_by_name, gr
 /// Prepended to agy prompts of write jobs.
 const AGY_WRITE: &str = "Tools for this task: use list_dir, find_by_name, grep_search and view_file to explore, \
     and your file editing tools to change files. run_command is not available here.";
+/// Prepended to agy prompts of full-access `/ask` jobs.
+const AGY_FULL: &str = "Tools for this task: use list_dir, find_by_name, grep_search and view_file to explore. \
+    run_command is available for commands that only read or look things up (git log, grep, scripts that \
+    query data). Do not modify files, do not commit or push.";
 /// Where Codex writes its last message, relative to the worktree.
 pub const CODEX_LAST_MESSAGE: &str = ".pilot-last-message.txt";
 
@@ -35,6 +39,11 @@ pub struct Invocation {
     pub answer_file: Option<PathBuf>,
     pub env_set: Vec<(String, String)>,
     pub env_remove: Vec<String>,
+    /// Folder the process starts in; default: the job folder.
+    pub cwd: Option<PathBuf>,
+    /// Command run before killing the process tree on cancel or timeout (WSL: stop the
+    /// Linux process, which killing wsl.exe may not reach).
+    pub on_kill: Option<(String, Vec<String>)>,
 }
 
 /// What a line of agent output means.
@@ -58,8 +67,12 @@ pub enum Access<'a> {
     /// `/fix`: read and edit files in the worktree, and run `test_command` where the CLI can
     /// allow a single command. No network tools.
     Write { test_command: Option<&'a str> },
+    /// `/ask` by an agent with `full_access`: no permission checks, so it can run commands.
+    /// The prompt still asks it not to change anything; the worktree is thrown away after.
+    Full,
 }
 
+#[cfg(test)]
 /// Build a read-only run of `agent` with `prompt`, resuming `session` when given.
 /// `api_key` is the value of the agent's `api_key_env`, if set.
 pub fn read_only(
@@ -90,6 +103,8 @@ pub fn invocation(
         answer_file: None,
         env_set: Vec::new(),
         env_remove: host_session_vars(),
+        cwd: None,
+        on_kill: None,
     };
     let a = &mut inv.args;
     match agent.kind.as_str() {
@@ -98,6 +113,7 @@ pub fn invocation(
             // Only the listed tools, nothing else is asked or allowed; no MCP servers from the
             // owner's setup (they may have send tools). Edits stay inside the working folder.
             let (allowed, denied) = match access {
+                Access::Full => (String::new(), String::new()),
                 Access::ReadOnly => {
                     ("Read,Grep,Glob".to_string(), "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch".to_string())
                 }
@@ -110,8 +126,12 @@ pub fn invocation(
                     ("Read,Grep,Glob,Edit,Write,NotebookEdit".to_string(), "Bash,WebFetch,WebSearch".to_string())
                 }
             };
-            a.extend(["--permission-mode".into(), "dontAsk".into(), "--allowedTools".into(), allowed]);
-            a.extend(["--disallowedTools".into(), denied, "--strict-mcp-config".into()]);
+            if access == Access::Full {
+                a.extend(["--dangerously-skip-permissions".into(), "--strict-mcp-config".into()]);
+            } else {
+                a.extend(["--permission-mode".into(), "dontAsk".into(), "--allowedTools".into(), allowed]);
+                a.extend(["--disallowedTools".into(), denied, "--strict-mcp-config".into()]);
+            }
             if let Some(m) = &agent.model {
                 a.extend(["--model".into(), m.clone()]);
             }
@@ -131,11 +151,12 @@ pub fn invocation(
             a.push("--json".into());
             // `exec resume` has no --sandbox flag; the config key works for both. The
             // workspace-write sandbox allows edits in the worktree only, with no network.
-            let sandbox = match access {
-                Access::ReadOnly => "sandbox_mode=\"read-only\"",
-                Access::Write { .. } => "sandbox_mode=\"workspace-write\"",
-            };
-            a.extend(["-c".into(), sandbox.into(), "--skip-git-repo-check".into()]);
+            match access {
+                Access::ReadOnly => a.extend(["-c".into(), "sandbox_mode=\"read-only\"".into()]),
+                Access::Write { .. } => a.extend(["-c".into(), "sandbox_mode=\"workspace-write\"".into()]),
+                Access::Full => a.push("--dangerously-bypass-approvals-and-sandbox".into()),
+            }
+            a.push("--skip-git-repo-check".into());
             if let Some(m) = &agent.model {
                 a.extend(["-m".into(), m.clone()]);
             }
@@ -155,9 +176,11 @@ pub fn invocation(
                 "--print-timeout".into(),
                 format!("{timeout_secs}s"),
             ]);
-            if let Access::Write { .. } = access {
+            match access {
                 // File edits are accepted; terminal commands stay restricted.
-                a.extend(["--mode".into(), "accept-edits".into(), "--sandbox".into()]);
+                Access::Write { .. } => a.extend(["--mode".into(), "accept-edits".into(), "--sandbox".into()]),
+                Access::Full => a.push("--dangerously-skip-permissions".into()),
+                Access::ReadOnly => {}
             }
             if let Some(m) = &agent.model {
                 a.extend(["--model".into(), m.clone()]);
@@ -170,6 +193,7 @@ pub fn invocation(
             let note = match access {
                 Access::ReadOnly => AGY_READ_ONLY,
                 Access::Write { .. } => AGY_WRITE,
+                Access::Full => AGY_FULL,
             };
             let text = format!("{note}\n\n{prompt}");
             inv.prompt_file = Some((PathBuf::from(PROMPT_FILE), text));
@@ -401,6 +425,7 @@ mod tests {
             model: Some("m1".into()),
             timeout_secs: 600,
             api_key_env: None,
+            full_access: false,
         }
     }
 
@@ -453,6 +478,24 @@ mod tests {
         assert!(g.prompt_file.as_ref().unwrap().1.starts_with(AGY_WRITE));
         let r = read_only(&agent("agy"), "Q", None, 60, None);
         assert!(!r.args.contains(&"accept-edits".to_string()));
+    }
+
+    #[test]
+    fn full_access_skips_the_permission_checks() {
+        let f = |kind: &str| invocation(&agent(kind), "Q", None, 600, None, Access::Full);
+        let c = f("claude");
+        assert!(c.args.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(c.args.contains(&"--strict-mcp-config".to_string()), "still no MCP servers");
+        assert!(!c.args.iter().any(|a| a == "--allowedTools" || a == "dontAsk"));
+        let x = f("codex");
+        assert!(x.args.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+        assert!(!x.args.iter().any(|a| a.starts_with("sandbox_mode")));
+        let g = f("agy");
+        assert!(g.args.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(g.prompt_file.as_ref().unwrap().1.starts_with(AGY_FULL));
+        // Read-only runs never carry the flags.
+        let r = read_only(&agent("agy"), "Q", None, 600, None);
+        assert!(!r.args.iter().any(|a| a.contains("dangerously")));
     }
 
     #[test]

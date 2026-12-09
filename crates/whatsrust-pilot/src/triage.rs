@@ -10,6 +10,9 @@
 //!    last `context_messages` from scratch on first run, after `full_resummary_every`
 //!    messages, or when too much is new.
 //! 3. **Intent:** `none`, `needs_reply`, `question_about_project` or `request_change`.
+//! 4. **Trusted chats** (`[[trusted]]`): the same call also names the latest request and the
+//!    project it is about (one of the entry's projects, per request, not per chat); the
+//!    pilot then queues an agent answer for it, saved as a draft.
 //!
 //! Message text goes to the model inside a delimited block marked as untrusted data.
 //! The daily token cap (and USD cap, when prices are configured) stops automatic calls.
@@ -46,6 +49,8 @@ pub struct TriageResult {
     pub project: Option<(String, f64)>,
     /// A suggested reply, when one was asked for.
     pub draft: Option<String>,
+    /// Trusted chats: (project id, the request restated), when the latest messages hold one.
+    pub request: Option<(String, String)>,
 }
 
 pub struct Triage {
@@ -113,7 +118,8 @@ impl Triage {
         if !force && !cfg.triage.enabled {
             return Ok(Outcome::Skipped("triage disabled".into()));
         }
-        if !force && chat.is_group && !cfg.triage.include_groups {
+        let trusted = cfg.trusted(chat_jid).cloned();
+        if !force && chat.is_group && !cfg.triage.include_groups && trusted.is_none() {
             return self.skip(&chat, "groups are not triaged (triage.include_groups = false)");
         }
 
@@ -122,10 +128,10 @@ impl Triage {
         let chat = self.db.chat(chat_jid)?.context("chat vanished during triage")?;
         let classify = project_id.is_none() || chat.project_source.as_deref() == Some(ProjectSource::Ai.as_str());
         match project_id.as_deref().and_then(|id| cfg.project(id)) {
-            Some(p) if p.automation == 0 && !force => {
+            Some(p) if p.automation == 0 && !force && trusted.is_none() => {
                 return self.skip(&chat, "project automation is 0 (store only)");
             }
-            None if !cfg.triage.classify_unassigned && !force => {
+            None if !cfg.triage.classify_unassigned && !force && trusted.is_none() => {
                 return self.skip(&chat, "unassigned chats are not triaged (triage.classify_unassigned = false)");
             }
             _ => {}
@@ -181,6 +187,10 @@ impl Triage {
             classify,
             brief.as_deref(),
         );
+        let user = match &trusted {
+            Some(t) => format!("{}{user}", request_instructions(&cfg, &t.projects)),
+            None => user,
+        };
         let reply = self.call_llm(&cfg, &user)?;
         crate::llm::record_usage(&mut self.db, &cfg, &reply)?;
         let mut result = parse_result(&reply.value, &cfg)?;
@@ -230,8 +240,24 @@ impl Triage {
             }
         }
         self.db.finish_triage(&chat.chat_jid, Some(&result.intent), last.timestamp.max(chat.last_message_at))?;
+        // Trusted chat: the request goes to the project it is about.
+        let routed = match (&trusted, &result.request) {
+            (Some(t), Some((pid, text))) if !last.from_me && result.intent != "none" => {
+                match cfg.project(pid).filter(|_| t.projects.contains(pid)) {
+                    Some(p) => {
+                        let job = crate::jobs::trusted_ask(&mut self.db, &cfg, t, p, &chat.chat_jid, text)?;
+                        if let Some(job) = job {
+                            info!(chat = %chat.chat_jid, job, project = %p.id, "queued an agent answer (trusted chat)");
+                        }
+                        true
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
+        };
         // Automation 3: a question about the project gets a read-only agent answer as draft.
-        if result.intent == "question_about_project" && !last.from_me {
+        if result.intent == "question_about_project" && !last.from_me && !routed {
             if let Some(p) = project_id.as_deref().and_then(|id| cfg.project(id)) {
                 if let Some(job) = crate::jobs::auto_ask(&mut self.db, &cfg, p, &chat.chat_jid)? {
                     info!(chat = %chat.chat_jid, job, "queued an agent answer (automation 3)");
@@ -438,6 +464,30 @@ BRIEF>>>
     out
 }
 
+/// Extra instructions for a trusted chat: name the latest request and its project.
+pub fn request_instructions(cfg: &Config, projects: &[String]) -> String {
+    let mut out = String::from(
+        "This chat is trusted by the owner. Also return \"request\": the latest request or question \
+         addressed to the owner that is still open and that one of the projects below could answer \
+         (code, docs, data, a document to prepare), as {\"project\": \"<project id>\", \"text\": \"the request \
+         restated so it stands alone, in the chat's language, with the details the contact gave\"}. \
+         Pick the project from what the request is about, not from earlier topics. Return \"request\": null \
+         when there is no such request or the owner already answered it.\nProjects for requests:\n",
+    );
+    for p in projects.iter().filter_map(|id| cfg.project(id)) {
+        out.push_str(&format!("- id: {} | name: {}", p.id, p.name));
+        if let Some(d) = &p.description {
+            out.push_str(&format!(" | about: {d}"));
+        }
+        if !p.keywords.is_empty() {
+            out.push_str(&format!(" | keywords: {}", p.keywords.join(", ")));
+        }
+        out.push('\n');
+    }
+    out.push('\n');
+    out
+}
+
 /// The project's brief file (`brief` inside `workdir`), capped at 6000 characters; empty when
 /// there is none or it cannot be read.
 pub fn project_brief(p: &crate::config::Project) -> String {
@@ -497,7 +547,13 @@ pub fn parse_result(v: &Value, cfg: &Config) -> Result<TriageResult> {
     });
     let draft =
         v.get("draft_reply").and_then(Value::as_str).map(str::trim).filter(|d| !d.is_empty()).map(str::to_string);
-    Ok(TriageResult { summary, open_items, intent, project, draft })
+    let request = v.get("request").and_then(|r| {
+        let id = r.get("project").and_then(Value::as_str)?;
+        cfg.project(id)?;
+        let text = r.get("text").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty())?;
+        Some((id.to_string(), text.to_string()))
+    });
+    Ok(TriageResult { summary, open_items, intent, project, draft, request })
 }
 
 /// Run triage in the background. Returns the channel ingest uses to report active chats.
@@ -830,6 +886,57 @@ automation = 2",
         t.triage_chat("5511@s.whatsapp.net", false).unwrap();
         assert!(!seen.lock().unwrap()[1].contains("draft_reply"));
         assert!(t.db.pending_draft("5511@s.whatsapp.net").unwrap().is_none());
+    }
+
+    #[test]
+    fn trusted_chats_route_each_request_to_its_project() {
+        let raw = format!(
+            "{CFG}
+[[projects]]
+id = \"lab\"
+name = \"Lab\"
+workdir = \".\"
+agent = \"agy\"
+automation = 0
+
+[[agents]]
+id = \"agy\"
+kind = \"agy\"
+
+[[trusted]]
+jid = \"5511@s.whatsapp.net\"
+projects = [\"lab\"]
+"
+        )
+        .replace("chats = [\"120@g.us\"]", "chats = [\"120@g.us\"]\nagent = \"agy\"");
+        let raw = raw.replace("projects = [\"lab\"]", "projects = [\"lab\", \"shop\"]");
+        let cfg = ConfigHandle::fixed(Config::parse(&raw).unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut r = reply(None);
+        r["intent"] = json!("question_about_project");
+        r["request"] = json!({"project": "lab", "text": "Gerar um doc da página NPS L1"});
+        let mut t = Triage::new(cfg, Db::open_in_memory().unwrap(), None)
+            .with_llm(Box::new(FakeLlm { reply: r.clone(), seen: seen.clone() }));
+        add(&mut t, "A", "5511@s.whatsapp.net", 100, "consegue gerar um doc da página NPS L1?");
+        t.triage_chat("5511@s.whatsapp.net", false).unwrap();
+        let prompt = seen.lock().unwrap()[0].clone();
+        assert!(prompt.contains("This chat is trusted") && prompt.contains("- id: lab"), "{prompt}");
+        assert!(!prompt.contains("- id: site | name: Site\n\n"), "only the entry's projects are listed for requests");
+        let jobs = t.db.jobs(Some("5511@s.whatsapp.net"), 5).unwrap();
+        assert_eq!(jobs.len(), 1);
+        let j = &jobs[0];
+        assert_eq!((j.project_id.as_str(), j.agent_id.as_str(), j.requested_by.as_str()), ("lab", "agy", "auto"));
+        assert!(j.question.contains("Gerar um doc da página NPS L1"), "{}", j.question);
+        assert_eq!(j.notify_jid.as_deref(), Some("5577991229001@s.whatsapp.net"));
+
+        // A request for a project the entry does not list is ignored; so is one already answered.
+        r["request"] = json!({"project": "site", "text": "x"});
+        let mut t2 =
+            Triage::new(ConfigHandle::fixed(Config::parse(&raw).unwrap()), Db::open_in_memory().unwrap(), None)
+                .with_llm(Box::new(FakeLlm { reply: r, seen: seen.clone() }));
+        add(&mut t2, "A", "5511@s.whatsapp.net", 100, "e o site?");
+        t2.triage_chat("5511@s.whatsapp.net", false).unwrap();
+        assert!(t2.db.jobs(Some("5511@s.whatsapp.net"), 5).unwrap().is_empty());
     }
 
     #[test]

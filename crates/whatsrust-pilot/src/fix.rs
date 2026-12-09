@@ -433,6 +433,8 @@ fn test_invocation(program: String, args: Vec<String>, script: String) -> (Invoc
         answer_file: None,
         env_set: Vec::new(),
         env_remove: Vec::new(),
+        cwd: None,
+        on_kill: None,
     };
     (inv, script)
 }
@@ -440,6 +442,9 @@ fn test_invocation(program: String, args: Vec<String>, script: String) -> (Invoc
 /// A worktree at `path` on a new `branch` made from `start`, replacing leftovers of an
 /// earlier attempt.
 fn add_branch_worktree(workdir: &Path, path: &Path, branch: &str, start: &str) -> Result<()> {
+    if path.is_relative() {
+        anyhow::bail!("worktree path {} must be absolute", path.display());
+    }
     if path.exists() {
         remove_worktree(workdir, path);
     }
