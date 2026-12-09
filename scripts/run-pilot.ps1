@@ -5,14 +5,18 @@
 .DESCRIPTION
     The web UI (HTML/JS/CSS) is embedded in the binary, so the pilot must be rebuilt to pick
     up UI changes; this script always builds first (unless -NoBuild).
+    With -Instance <name>, runs in Documents\whatsrust-instances\<name>, with that folder's
+    pilot.toml (unless -Config) and .env; -Restart stops only that instance's pilot.
     To run the daemon and the pilot together, use run.ps1.
 
 .EXAMPLE
     .\scripts\run-pilot.ps1             # build and run with pilot.toml
     .\scripts\run-pilot.ps1 -Restart    # stop a running pilot first
     .\scripts\run-pilot.ps1 -Config other.toml
+    .\scripts\run-pilot.ps1 -Instance comercial
 #>
 param(
+    [string]$Instance,
     [string]$Config = 'pilot.toml',
     [switch]$NoBuild,
     [switch]$Restart,
@@ -22,16 +26,21 @@ param(
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\common.ps1"
 Set-Location $RepoRoot
+$instanceDir = Resolve-Instance $Instance
 
-Import-DotEnv
-Set-RunDefaults
-Stop-RepoProcess 'whatsrust-pilot' $Restart
+Import-DotEnv $instanceDir
+Set-RunDefaults $instanceDir
+Stop-RepoProcess 'whatsrust-pilot' $Restart $instanceDir
 
 if (-not $NoBuild) {
     & cargo build -p whatsrust-pilot
     if ($LASTEXITCODE -ne 0) { Write-Host 'Build failed.' -ForegroundColor Red; exit $LASTEXITCODE }
 }
 
-$cmd = if ($PilotArgs) { $PilotArgs } else { @('run') }
-& (Join-Path $RepoRoot 'target\debug\whatsrust-pilot.exe') --config $Config @cmd
+$pilotExe = Get-RunExe 'whatsrust-pilot' 'debug' $instanceDir
+Set-Location (Get-RunDir $instanceDir)
+# [string[]]: an `if` returning a one-item array yields a bare string, and splatting a
+# string passes only its first character ("r" instead of "run").
+[string[]]$cmd = if ($PilotArgs) { $PilotArgs } else { @('run') }
+& $pilotExe --config $Config @cmd
 exit $LASTEXITCODE

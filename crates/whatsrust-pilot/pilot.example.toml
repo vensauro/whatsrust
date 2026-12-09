@@ -56,6 +56,18 @@ allow = ["resume", "digest", "draft", "ask", "fix", "tag", "jobs", "cancel"]
 # test_command, commits, pushes the branch and opens a PR with gh (a draft if tests fail).
 # Uses your own git and gh logins. Never pushes to the base branch, never merges.
 # pr = { enabled = true, base = "main", test_command = "cargo test -p whatsrust-pilot" }
+# repos = ["backend", "frontend"]  # project of several git repos inside workdir (no /fix then)
+# wsl = true                       # workdir = '\\wsl.localhost\Ubuntu\home\me\app': /ask runs inside WSL
+# link = ["node_modules", ".env"]  # WSL only: symlinked from your copy into each job (real credentials!)
+
+# Contacts and groups you trust: each request in them is routed to one of `projects` (per
+# request, not per chat) and answered by that project's agent, as a draft you approve.
+# [[trusted]]
+# jid = "5500000000000@s.whatsapp.net"
+# name = "Ana"
+# projects = ["whatsrust"]
+# auto_answer = true   # false: only route and summarize
+# notify = true        # tell you in your own chat when an answer is drafted
 
 # Native CLIs only, logged in once by you (run each once in a terminal). The pilot never
 # reads or reuses their logins. Every job runs in its own throwaway git worktree.
@@ -74,9 +86,13 @@ allow = ["resume", "digest", "draft", "ask", "fix", "tag", "jobs", "cancel"]
 # id = "agy"          # Antigravity: headless it cannot run shell commands, so /ask often
 # kind = "agy"        # stops early, and /fix can only edit files. Prefer claude or codex.
 # model = "gemini-3.5-flash"
+# full_access = true  # opt-in: /ask without permission checks (agy/claude --dangerously-skip-permissions,
+#                     # codex --dangerously-bypass-approvals-and-sandbox) so it can run commands.
+#                     # Only for your own jobs and [[trusted]] chats. Runs as you, with your logins.
 
 # [jobs]
 # worktree_dir = "C:/pilot-jobs"   # default: <temp>/whatsrust-pilot-jobs; must be outside every project
 # max_concurrent = 2
 # ask_timeout_secs = 600
 # fix_timeout_secs = 1800          # agent run and tests of a /fix job; one /fix per project at a time
+# wsl_worktree_dir = "/tmp/whatsrust-pilot-jobs"   # job worktrees of wsl projects, inside the distro

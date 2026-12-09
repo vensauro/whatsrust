@@ -35,6 +35,10 @@ pub struct Config {
     pub projects: Vec<Project>,
     #[serde(default)]
     pub agents: Vec<Agent>,
+    /// Contacts and groups the pilot acts on by itself: each request is routed to one of
+    /// their projects and answered by an agent, as a draft.
+    #[serde(default)]
+    pub trusted: Vec<Trusted>,
     #[serde(default)]
     pub jobs: JobsSection,
     /// Folder of the config file; `.env` is looked up here (then in the working directory).
@@ -206,6 +210,19 @@ pub struct Project {
     #[serde(default)]
     pub description: Option<String>,
     pub workdir: PathBuf,
+    /// Git repositories inside `workdir` (relative paths) when the project spans several;
+    /// `workdir` itself then need not be a repository. Agents get one worktree per repo.
+    #[serde(default)]
+    pub repos: Vec<PathBuf>,
+    /// Run agent jobs inside WSL: `workdir` is a `\\wsl.localhost\<distro>\...` path, the
+    /// worktrees are made by the distro's git under `jobs.wsl_worktree_dir` and the agent CLI
+    /// runs there (its Linux install and login). `/ask` only.
+    #[serde(default)]
+    pub wsl: bool,
+    /// Paths inside `workdir` linked (symlinks, not copies) into every job checkout, e.g.
+    /// `node_modules` or `.env`, so the agent can run the project's own scripts. WSL only.
+    #[serde(default)]
+    pub link: Vec<PathBuf>,
     /// Context file inside `workdir`, used for reply drafts.
     #[serde(default)]
     pub brief: Option<PathBuf>,
@@ -262,6 +279,30 @@ pub struct Agent {
     /// Use an API key from this environment variable instead of the CLI's own login.
     #[serde(default)]
     pub api_key_env: Option<String>,
+    /// Run `/ask` jobs without the CLI's permission checks (agy and claude
+    /// `--dangerously-skip-permissions`, codex `--dangerously-bypass-approvals-and-sandbox`),
+    /// so the agent can run shell commands to look things up. Applies only to jobs the owner
+    /// asked for and to `[[trusted]]` chats; everything else stays read-only. Off by default.
+    #[serde(default)]
+    pub full_access: bool,
+}
+
+/// A contact or group the owner trusts: the pilot routes each request in it to one of
+/// `projects` and queues an agent answer, saved as a draft (never sent by itself).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Trusted {
+    pub jid: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Projects its requests can be about.
+    pub projects: Vec<String>,
+    /// Queue an agent answer for each request (default true); off: routing and summaries only.
+    #[serde(default = "default_true")]
+    pub auto_answer: bool,
+    /// Tell the owner in their own chat when an answer is ready (default true).
+    #[serde(default = "default_true")]
+    pub notify: bool,
 }
 
 /// Agent jobs (`/ask`, `/fix`): where their throwaway git worktrees live and how many run at once.
@@ -282,6 +323,9 @@ pub struct JobsSection {
     /// agent's `timeout_secs`).
     #[serde(default = "default_fix_timeout")]
     pub fix_timeout_secs: u64,
+    /// Linux folder for the job worktrees of `wsl` projects (inside each distro).
+    #[serde(default = "default_wsl_worktree_dir")]
+    pub wsl_worktree_dir: String,
 }
 
 impl Default for JobsSection {
@@ -291,8 +335,13 @@ impl Default for JobsSection {
             max_concurrent: default_max_concurrent(),
             ask_timeout_secs: default_ask_timeout(),
             fix_timeout_secs: default_fix_timeout(),
+            wsl_worktree_dir: default_wsl_worktree_dir(),
         }
     }
+}
+
+fn default_wsl_worktree_dir() -> String {
+    "/tmp/whatsrust-pilot-jobs".into()
 }
 
 impl JobsSection {
@@ -384,6 +433,9 @@ impl Config {
         let raw = std::fs::read_to_string(path).with_context(|| format!("cannot read config {}", path.display()))?;
         let mut cfg = Self::parse(&raw).with_context(|| format!("invalid config {}", path.display()))?;
         let base = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        // Absolute: git runs with `-C <project>`, so a relative worktree path would land
+        // inside the project instead of next to this file.
+        let base = &std::path::absolute(base).with_context(|| format!("resolving {}", base.display()))?;
         if cfg.pilot.db.is_relative() {
             cfg.pilot.db = base.join(&cfg.pilot.db);
         }
@@ -537,6 +589,68 @@ impl Config {
                     errors.push(format!("projects {:?}: chat {jid:?} is not a full JID (missing @)", p.id));
                 }
             }
+            for r in &p.repos {
+                if r.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+                    errors.push(format!(
+                        "projects {:?}: repo {} must be a relative path inside workdir",
+                        p.id,
+                        r.display()
+                    ));
+                }
+            }
+            if p.pr.enabled && !p.repos.is_empty() {
+                errors.push(format!("projects {:?}: pr.enabled is not supported with repos", p.id));
+            }
+            for l in &p.link {
+                if l.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+                    errors.push(format!(
+                        "projects {:?}: link {} must be a relative path inside workdir",
+                        p.id,
+                        l.display()
+                    ));
+                }
+            }
+            if !p.link.is_empty() && !p.wsl {
+                errors.push(format!("projects {:?}: link is only supported with wsl = true", p.id));
+            }
+            if p.wsl {
+                if crate::wsl::split_unc(&p.workdir).is_none() {
+                    errors.push(format!(
+                        "projects {:?}: wsl = true needs a workdir like \\\\wsl.localhost\\<distro>\\home\\... (got {})",
+                        p.id,
+                        p.workdir.display()
+                    ));
+                }
+                if p.pr.enabled {
+                    errors.push(format!("projects {:?}: pr.enabled (/fix) is not supported with wsl yet", p.id));
+                }
+            }
+        }
+        let wdir = &self.jobs.wsl_worktree_dir;
+        if !wdir.starts_with('/') || wdir.split('/').any(|c| c == "..") || wdir.trim_end_matches('/').is_empty() {
+            errors.push(format!("jobs.wsl_worktree_dir must be an absolute Linux folder (got {wdir:?})"));
+        }
+
+        let mut trusted = HashSet::new();
+        for t in &self.trusted {
+            if !t.jid.contains('@') {
+                errors.push(format!("trusted: {:?} is not a full JID (missing @)", t.jid));
+            }
+            if !trusted.insert(bare_jid(&t.jid)) {
+                errors.push(format!("trusted: duplicate chat {:?}", t.jid));
+            }
+            if t.projects.is_empty() {
+                errors.push(format!("trusted {:?}: list at least one project", t.jid));
+            }
+            for id in &t.projects {
+                match self.project(id) {
+                    None => errors.push(format!("trusted {:?}: unknown project {id:?}", t.jid)),
+                    Some(p) if t.auto_answer && p.agent.is_none() => {
+                        errors.push(format!("trusted {:?}: project {id:?} has no agent (auto_answer needs one)", t.jid))
+                    }
+                    _ => {}
+                }
+            }
         }
 
         if errors.is_empty() {
@@ -553,7 +667,16 @@ impl Config {
                 errors.push(format!("projects {:?}: workdir {} does not exist", p.id, p.workdir.display()));
                 continue;
             }
-            if p.agent.is_some() && !p.workdir.join(".git").exists() {
+            for r in &p.repos {
+                if !p.workdir.join(r).join(".git").exists() {
+                    errors.push(format!(
+                        "projects {:?}: repo {} is not a git repository",
+                        p.id,
+                        p.workdir.join(r).display()
+                    ));
+                }
+            }
+            if p.agent.is_some() && p.repos.is_empty() && !p.workdir.join(".git").exists() {
                 errors.push(format!(
                     "projects {:?}: agent jobs run in git worktrees, but {} is not a git repository",
                     p.id,
@@ -561,7 +684,7 @@ impl Config {
                 ));
             }
             let jobs = self.jobs.worktree_dir();
-            let inside = jobs.starts_with(&p.workdir)
+            let inside = !p.wsl && jobs.starts_with(&p.workdir)
                 || matches!((jobs.canonicalize(), p.workdir.canonicalize()), (Ok(j), Ok(w)) if j.starts_with(&w));
             if inside {
                 errors.push(format!(
@@ -642,6 +765,21 @@ impl Config {
     /// The project that lists this chat in `chats`, if any.
     pub fn project_for_chat(&self, chat_jid: &str) -> Option<&Project> {
         self.projects.iter().find(|p| p.chats.iter().any(|c| same_user(c, chat_jid)))
+    }
+
+    /// The `[[trusted]]` entry of this chat, if any.
+    pub fn trusted(&self, chat_jid: &str) -> Option<&Trusted> {
+        self.trusted.iter().find(|t| same_user(&t.jid, chat_jid))
+    }
+
+    /// May a job use an agent's `full_access`? Only when the owner asked (UI or their own
+    /// WhatsApp) or the pilot queued it for a trusted chat; never for a contact's command.
+    pub fn full_access_allowed(&self, requested_by: &str, chat_jid: Option<&str>) -> bool {
+        match requested_by {
+            "ui" => true,
+            "auto" => chat_jid.is_some_and(|c| self.trusted(c).is_some()),
+            other => other.strip_prefix("whatsapp:").is_some_and(|j| self.is_owner(j)),
+        }
     }
 
     /// The first project mapped to one of these WhatsApp label names (case-insensitive).
@@ -902,6 +1040,22 @@ allow = [\"launch\"]
     }
 
     #[test]
+    fn a_config_loaded_by_bare_file_name_gets_absolute_paths() {
+        // Tests run in the crate folder, which holds the example config.
+        let dir = std::env::temp_dir().join(format!("pilot-relcfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pilot.toml");
+        std::fs::write(&file, format!("{MINIMAL}\n[jobs]\nworktree_dir = \"jobs\"\n")).unwrap();
+        let rel = Path::new("pilot.example.toml");
+        let cfg = Config::load(rel).unwrap();
+        assert!(cfg.pilot.db.is_absolute(), "{}", cfg.pilot.db.display());
+        assert!(cfg.base_dir.is_absolute());
+        let cfg = Config::load(&file).unwrap();
+        assert_eq!(cfg.jobs.worktree_dir(), dir.join("jobs"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn dotenv_values() {
         let raw = "# comment\nOTHER=1\nexport GEMINI_API_KEY=\"abc\"\nEMPTY=\n";
         assert_eq!(dotenv_lookup(raw, "GEMINI_API_KEY").as_deref(), Some("abc"));
@@ -927,5 +1081,70 @@ labels = [\"Loja\"]
         assert!(cfg.project_for_chat("999@g.us").is_none());
         assert_eq!(cfg.project_for_labels(["x", " loja "]).map(|p| p.id.as_str()), Some("shop"));
         assert!(cfg.project_for_labels(["x"]).is_none());
+    }
+
+    #[test]
+    fn trusted_chats_and_full_access() {
+        let base = format!(
+            "{MINIMAL}
+[[agents]]
+id = \"agy\"
+kind = \"agy\"
+full_access = true
+
+[[projects]]
+id = \"lab\"
+name = \"Lab\"
+workdir = \".\"
+repos = [\"backend\", \"frontend\"]
+agent = \"agy\"
+
+[[projects]]
+id = \"blog\"
+name = \"Blog\"
+workdir = \".\"
+"
+        );
+        let ok = format!("{base}\n[[trusted]]\njid = \"5571@s.whatsapp.net\"\nprojects = [\"lab\"]\n");
+        let cfg = Config::parse(&ok).unwrap();
+        let t = cfg.trusted("5571:3@s.whatsapp.net").unwrap();
+        assert!(t.auto_answer && t.notify);
+        assert!(cfg.agents[0].full_access);
+        assert_eq!(cfg.projects[0].repos.len(), 2);
+
+        assert!(cfg.full_access_allowed("ui", None));
+        assert!(cfg.full_access_allowed("whatsapp:5577991229001@s.whatsapp.net", Some("1@s.whatsapp.net")));
+        assert!(cfg.full_access_allowed("auto", Some("5571@s.whatsapp.net")));
+        assert!(!cfg.full_access_allowed("auto", Some("5599@s.whatsapp.net")), "untrusted chat");
+        // A contact's own command never gets it, even from a trusted chat.
+        assert!(!cfg.full_access_allowed("whatsapp:5571@s.whatsapp.net", Some("5571@s.whatsapp.net")));
+
+        let err = |extra: &str| Config::parse(&format!("{base}\n{extra}")).unwrap_err().to_string();
+        assert!(err("[[trusted]]\njid = \"5571@s.whatsapp.net\"\nprojects = [\"nope\"]").contains("unknown project"));
+        assert!(err("[[trusted]]\njid = \"5571@s.whatsapp.net\"\nprojects = [\"blog\"]").contains("has no agent"));
+        assert!(err("[[trusted]]\njid = \"5571@s.whatsapp.net\"\nprojects = []").contains("at least one"));
+        let no_answer =
+            format!("{base}\n[[trusted]]\njid = \"5571@s.whatsapp.net\"\nprojects = [\"blog\"]\nauto_answer = false");
+        assert!(Config::parse(&no_answer).is_ok());
+        let escape = ok.replace("repos = [\"backend\", \"frontend\"]", "repos = [\"../other\"]");
+        assert!(Config::parse(&escape).unwrap_err().to_string().contains("relative path inside workdir"));
+    }
+
+    #[test]
+    fn wsl_projects_need_a_wsl_workdir() {
+        let project = |extra: &str| {
+            format!("{MINIMAL}\n[[projects]]\nid = \"app\"\nname = \"App\"\nworkdir = '\\\\wsl.localhost\\Ubuntu\\home\\me\\app'\n{extra}\n")
+        };
+        let cfg = Config::parse(&project("wsl = true\nlink = [\"node_modules\", \".env\"]")).unwrap();
+        assert!(cfg.projects[0].wsl);
+        assert_eq!(cfg.jobs.wsl_worktree_dir, "/tmp/whatsrust-pilot-jobs");
+        let err = |extra: &str| Config::parse(&project(extra)).unwrap_err().to_string();
+        assert!(err("link = [\".env\"]").contains("only supported with wsl"));
+        assert!(err("wsl = true\nlink = [\"../x\"]").contains("relative path inside workdir"));
+        assert!(err("wsl = true\nagent = \"a\"\npr = { enabled = true }").contains("not supported with wsl"));
+        let windows = format!("{MINIMAL}\n[[projects]]\nid = \"app\"\nname = \"App\"\nworkdir = \"C:/code/app\"\nwsl = true\n");
+        assert!(Config::parse(&windows).unwrap_err().to_string().contains("wsl.localhost"));
+        let bad_dir = format!("{}\n[jobs]\nwsl_worktree_dir = \"tmp/jobs\"\n", project("wsl = true"));
+        assert!(Config::parse(&bad_dir).unwrap_err().to_string().contains("absolute Linux folder"));
     }
 }

@@ -32,6 +32,7 @@ Pure Rust WhatsApp bridge. Single binary, no Node.js.
 - `scripts/run.ps1` builds and runs the daemon and the pilot together in one console (Ctrl+C stops both); logs also go to `logs/` (`WHATSRUST_LOG_DIR`). Shared helpers in `scripts/common.ps1`.
 - `scripts/run-pilot.ps1` builds and runs the pilot (`-Restart`, `-NoBuild`, `-Config`); always rebuild after UI changes, the web assets are embedded in the binary.
 - `scripts/run-daemon.ps1` builds and runs the daemon with `.env` loaded (`-Restart`, `-NoBuild`, `-Release`). Builds with `local-whisper` when `WHISPER_MODEL_PATH` is set (`-Cuda` for GPU). The daemon itself does not read `.env`.
+- Several WhatsApp numbers: all three scripts take `-Instance <name>`. They run in `Documents\whatsrust-instances\<name>` (`WHATSRUST_INSTANCES_DIR` overrides), which holds that number's `whatsapp.db`, downloads, logs, `pilot.toml` and a `.env` with its own `WHATSRUST_PORT`. That `.env` loads before the repo's. The binaries are copied to `<name>\bin` and run from there. `-Restart` stops only that instance. Without `-Instance`, the scripts use the repo root as before.
 
 ## Patterns
 - SQLite-first sends: all 17 ops enqueue to SQLite via `enqueue_job()`, worker executes via `execute_job()`
@@ -49,6 +50,7 @@ Pure Rust WhatsApp bridge. Single binary, no Node.js.
 ## whatsrust-pilot
 - AI features (summaries, project tagging, drafts, coding-agent jobs) live in `crates/whatsrust-pilot`, NOT in the bridge. Keep the bridge a plain WhatsApp bridge so it stays easy to sync with upstream.
 - Config: `pilot.toml` (gitignored; template `crates/whatsrust-pilot/pilot.example.toml`). Data: `pilot.db` (gitignored). Schema migrations in `db.rs` (`PRAGMA user_version`, currently v7; v7 added `messages.transcript`: a late transcript makes triage re-summarize the chat from scratch). The LLM key is read from `llm.api_key_env` in the environment or a `.env`; `pilot.toml` hot-reloads. The Settings page edits projects, senders, agents, `[llm]`, `[triage]` and `[jobs]`; `[pilot]` and agent `command` stay file-only.
+- `[[trusted]]` chats (file-only): triage restates each request and routes it to one of the entry's projects, then queues an `/ask` (draft + note to the owner). Agent `full_access = true` (opt-in) runs `/ask` without the CLI's permission checks, only for owner jobs and trusted chats. Projects can span several git repos (`repos`), one worktree each. `wsl = true` projects (`workdir` = `\\wsl.localhost\<distro>\...`) run `/ask` inside WSL (`wsl.rs`): distro git worktrees under `jobs.wsl_worktree_dir`, agent via `wsl.exe` + login shell + `timeout`, `link` symlinks (e.g. `node_modules`, `.env`) from the owner's copy. Live test: `cargo test -p whatsrust-pilot -- --ignored wsl`.
 - Run: `cargo run -p whatsrust-pilot -- --config pilot.toml run` with the daemon running.
 - Agents are the vendors' own CLIs (claude, codex, agy) logged in by the owner; never reuse their OAuth tokens in other tools.
 - Format the pilot with `rustfmt` using its `crates/whatsrust-pilot/rustfmt.toml` (120 columns); `cargo fmt` at the workspace root would also reformat the bridge.

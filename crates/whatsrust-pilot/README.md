@@ -107,6 +107,71 @@ Per project, `automation` sets how much happens without you asking:
 
 Drafts are never sent automatically.
 
+## Trusted contacts and groups
+
+A `[[trusted]]` entry makes the pilot act on a chat by itself, whatever the projects'
+automation level. When the contact asks for something, triage restates the request and
+picks which of the entry's `projects` it is about. The project is chosen per request, so
+a contact who works with you on two projects gets each question answered from the right
+code. The pilot then queues an `/ask` job on that project. The agent answers or, if the
+request is unclear, writes a short question back. Either way the text is saved as a draft
+for you to approve, and a note goes to your own chat (`notify = false` turns the note off).
+
+```toml
+[[trusted]]
+jid = "5571...@s.whatsapp.net"   # a contact, or a group (...@g.us)
+name = "Ana"
+projects = ["trilhai", "iflowlab"]
+# auto_answer = false            # only route and summarize, no agent jobs
+```
+
+A project can span several repositories: set `workdir` to their parent folder and list them
+in `repos = ["backend", "frontend"]`. Each job then gets a folder with one worktree per repo
+(`/fix` is not available for such projects).
+
+### Projects in WSL
+
+For a project that lives in WSL, set `wsl = true` and give `workdir` as its
+`\\wsl.localhost\<distro>\...` path. Each `/ask` job then runs inside the distro:
+
+- the distro's own git makes the throwaway worktree under `jobs.wsl_worktree_dir`
+  (default `/tmp/whatsrust-pilot-jobs`);
+- the agent CLI starts through `wsl.exe` and your login shell, so it is the Linux install of
+  the CLI, logged in inside WSL, with your Linux tools on `PATH`. It runs under `timeout`, and
+  cancel stops the Linux process too;
+- `link = ["node_modules", ".env"]` symlinks those paths from your working copy into the
+  worktree, so the agent can run the project's own scripts. With `repos`, link per repo
+  (`"backend/.env"`). Cleanup removes the links, never what they point to.
+
+```toml
+[[projects]]
+id = "app"
+name = "App"
+workdir = '\\wsl.localhost\Ubuntu\home\me\app'
+wsl = true
+link = ["node_modules", ".env"]
+agent = "claude"
+```
+
+A linked `.env` gives the agent your real credentials: with `full_access` it will use them
+(databases, APIs). Prefer a `.env` with a read-only database user. `/fix` does not run in
+WSL yet.
+
+### Full access (opt-in)
+
+By default `/ask` agents only read files. Antigravity, for example, cannot run any command
+headless and often stops early. `full_access = true` on an agent starts it without the CLI's
+permission checks: `--dangerously-skip-permissions` for agy and claude,
+`--dangerously-bypass-approvals-and-sandbox` for codex. The agent can then run commands to
+look things up (git history, scripts, data queries). This applies only to jobs you start
+(UI or your own WhatsApp) and to automatic jobs for trusted chats. A contact's own `/ask`
+command never gets it.
+
+The agent then runs as your Windows user, with your git, gh and SSH logins and network
+access. The prompt tells it not to change anything and treats the contact's messages as data,
+but nothing enforces that. Only enable it for contacts you trust not to try to steer the
+agent.
+
 ## How jobs run
 
 - Every job runs in a throwaway `git worktree` under `jobs.worktree_dir`, never in your
@@ -140,8 +205,9 @@ failed to send in the last 24 hours.
 
 - Contact messages are untrusted text. Prompts mark them as such, and agents only run for
   you or allowlisted senders.
-- `/ask` agents have read-only tools; `/fix` agents can edit files and run only the test
-  command, inside the job's worktree. Web access is disabled for Claude.
+- `/ask` agents have read-only tools, unless the agent has `full_access` (see above); `/fix`
+  agents can edit files and run only the test command, inside the job's worktree. Web access
+  is disabled for Claude.
 - API keys come from the environment or `.env`, never from `pilot.toml`. The UI never shows
   them.
 - `pilot.toml` and `pilot.db` hold your contacts and chat history: both are gitignored.

@@ -17,6 +17,7 @@ mod llm;
 mod settings;
 mod triage;
 mod web;
+mod wsl;
 
 use std::path::PathBuf;
 
