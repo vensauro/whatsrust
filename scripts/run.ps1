@@ -9,13 +9,18 @@
       API, then runs the pilot in the foreground.
     - Logs also go to logs\whatsrust.log.<date> and logs\pilot.log.<date>.
     - Ctrl+C stops both.
+    - With -Instance <name>, runs both in Documents\whatsrust-instances\<name> (that number's
+      whatsapp.db, downloads, logs, .env with WHATSRUST_PORT, and pilot.toml), and stops only
+      that instance. Run one console per instance (one per WhatsApp number).
 
 .EXAMPLE
     .\scripts\run.ps1
     .\scripts\run.ps1 -NoBuild
     .\scripts\run.ps1 -Cuda          # local Whisper on the GPU
+    .\scripts\run.ps1 -Instance comercial
 #>
 param(
+    [string]$Instance,
     [switch]$NoBuild,
     [switch]$Release,
     [switch]$Cuda,
@@ -25,11 +30,12 @@ param(
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\common.ps1"
 Set-Location $RepoRoot
+$instanceDir = Resolve-Instance $Instance
 
-Import-DotEnv
-Set-RunDefaults
-Stop-RepoProcess 'whatsrust-pilot' $true
-Stop-RepoProcess 'whatsrust' $true
+Import-DotEnv $instanceDir
+Set-RunDefaults $instanceDir
+Stop-RepoProcess 'whatsrust-pilot' $true $instanceDir
+Stop-RepoProcess 'whatsrust' $true $instanceDir
 
 if (-not $NoBuild) {
     & cargo @(Get-DaemonBuildArgs $Release $Cuda)
@@ -41,13 +47,14 @@ if (-not $NoBuild) {
 }
 
 $profileDir = if ($Release) { 'release' } else { 'debug' }
-$daemonExe = Join-Path $RepoRoot "target\$profileDir\whatsrust.exe"
-$pilotExe = Join-Path $RepoRoot "target\$profileDir\whatsrust-pilot.exe"
+$daemonExe = Get-RunExe 'whatsrust' $profileDir $instanceDir
+$pilotExe = Get-RunExe 'whatsrust-pilot' $profileDir $instanceDir
+Set-Location (Get-RunDir $instanceDir)
 Write-TranscriptionStatus
 Write-Host "Logs: $env:WHATSRUST_LOG_DIR" -ForegroundColor DarkGray
 
 # The daemon shares this console: Ctrl+C reaches it, and its REPL reads what you type.
-$daemon = Start-Process -FilePath $daemonExe -NoNewWindow -PassThru
+$daemon = Start-Process -FilePath $daemonExe -WorkingDirectory (Get-Location).Path -NoNewWindow -PassThru
 try {
     $port = if ($env:WHATSRUST_PORT) { [int]$env:WHATSRUST_PORT } else { 7270 }
     $deadline = (Get-Date).AddSeconds(60)

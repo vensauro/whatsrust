@@ -32,6 +32,7 @@ Pure Rust WhatsApp bridge. Single binary, no Node.js.
 - `scripts/run.ps1` builds and runs the daemon and the pilot together in one console (Ctrl+C stops both); logs also go to `logs/` (`WHATSRUST_LOG_DIR`). Shared helpers in `scripts/common.ps1`.
 - `scripts/run-pilot.ps1` builds and runs the pilot (`-Restart`, `-NoBuild`, `-Config`); always rebuild after UI changes, the web assets are embedded in the binary.
 - `scripts/run-daemon.ps1` builds and runs the daemon with `.env` loaded (`-Restart`, `-NoBuild`, `-Release`). Builds with `local-whisper` when `WHISPER_MODEL_PATH` is set (`-Cuda` for GPU). The daemon itself does not read `.env`.
+- Several WhatsApp numbers: all three scripts take `-Instance <name>`. They run in `Documents\whatsrust-instances\<name>` (`WHATSRUST_INSTANCES_DIR` overrides), which holds that number's `whatsapp.db`, downloads, logs, `pilot.toml` and a `.env` with its own `WHATSRUST_PORT`. That `.env` loads before the repo's. The binaries are copied to `<name>\bin` and run from there. `-Restart` stops only that instance. Without `-Instance`, the scripts use the repo root as before.
 
 ## Patterns
 - SQLite-first sends: all 17 ops enqueue to SQLite via `enqueue_job()`, worker executes via `execute_job()`

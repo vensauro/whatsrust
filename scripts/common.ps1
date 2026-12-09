@@ -2,31 +2,75 @@
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 
-# Load KEY=VALUE lines from .env in the repo root. Variables already set in the shell win.
-function Import-DotEnv {
-    $envFile = Join-Path $RepoRoot '.env'
-    if (-not (Test-Path $envFile)) { return }
-    foreach ($line in Get-Content $envFile) {
-        $t = $line.Trim()
-        if (-not $t -or $t.StartsWith('#') -or -not $t.Contains('=')) { continue }
-        $name, $value = $t.Split('=', 2)
-        $name = $name.Trim() -replace '^export\s+', ''
-        $value = $value.Trim().Trim('"').Trim("'")
-        if (-not [Environment]::GetEnvironmentVariable($name)) {
-            [Environment]::SetEnvironmentVariable($name, $value)
-        }
-    }
-    Write-Host 'Loaded .env' -ForegroundColor DarkGray
+# Named instances (-Instance <name>): one folder per WhatsApp number, under
+# Documents\whatsrust-instances (WHATSRUST_INSTANCES_DIR overrides). The folder holds that number's
+# whatsapp.db, downloads, logs, an optional .env (WHATSRUST_PORT, ...) and pilot.toml. The binaries
+# are copied to <folder>\bin and run from there, so a rebuild never touches a running instance.
+function Get-InstancesRoot {
+    if ($env:WHATSRUST_INSTANCES_DIR) { return $env:WHATSRUST_INSTANCES_DIR }
+    Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'whatsrust-instances'
 }
 
-# Processes of this repo's builds (target\*\<name>.exe).
-function Get-RepoProcess([string]$Name) {
-    Get-Process $Name -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$RepoRoot\target\*" }
+# Full path of the instance folder, or $null without -Instance. Exits when it does not exist.
+function Resolve-Instance([string]$Name) {
+    if (-not $Name) { return $null }
+    $dir = Join-Path (Get-InstancesRoot) $Name
+    if (-not (Test-Path $dir -PathType Container)) {
+        Write-Host "Instance folder not found: $dir" -ForegroundColor Red
+        exit 1
+    }
+    Write-Host "Instance: $Name ($dir)" -ForegroundColor Cyan
+    (Resolve-Path $dir).Path
+}
+
+# Folder the daemon and the pilot run in: the instance folder, else the repo root.
+function Get-RunDir([string]$InstanceDir) {
+    if ($InstanceDir) { $InstanceDir } else { $RepoRoot }
+}
+
+# Load KEY=VALUE lines from the instance's .env, then from .env in the repo root. Variables already
+# set in the shell win, then the instance's, then the repo's (shared keys such as the LLM key).
+function Import-DotEnv([string]$InstanceDir) {
+    $files = @()
+    if ($InstanceDir) { $files += Join-Path $InstanceDir '.env' }
+    $files += Join-Path $RepoRoot '.env'
+    foreach ($envFile in $files) {
+        if (-not (Test-Path $envFile)) { continue }
+        foreach ($line in Get-Content $envFile) {
+            $t = $line.Trim()
+            if (-not $t -or $t.StartsWith('#') -or -not $t.Contains('=')) { continue }
+            $name, $value = $t.Split('=', 2)
+            $name = $name.Trim() -replace '^export\s+', ''
+            $value = $value.Trim().Trim('"').Trim("'")
+            if (-not [Environment]::GetEnvironmentVariable($name)) {
+                [Environment]::SetEnvironmentVariable($name, $value)
+            }
+        }
+        Write-Host "Loaded $envFile" -ForegroundColor DarkGray
+    }
+}
+
+# Running copies of <name>: the repo's builds (target\*\<name>.exe), or with an instance folder only
+# that instance's copy (<folder>\bin\<name>.exe), so instances never stop each other.
+function Get-RepoProcess([string]$Name, [string]$InstanceDir) {
+    $prefix = if ($InstanceDir) { Join-Path $InstanceDir 'bin' } else { Join-Path $RepoRoot 'target' }
+    Get-Process $Name -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$prefix\*" }
+}
+
+# Path of the <name>.exe to run: the build in target\<profile>, or with an instance folder a copy of it
+# in <folder>\bin. Call it after stopping that instance, so the copy is not locked.
+function Get-RunExe([string]$Name, [string]$ProfileDir, [string]$InstanceDir) {
+    $exe = Join-Path $RepoRoot "target\$ProfileDir\$Name.exe"
+    if (-not $InstanceDir) { return $exe }
+    $bin = Join-Path $InstanceDir 'bin'
+    New-Item -ItemType Directory -Force $bin | Out-Null
+    Copy-Item $exe $bin -Force
+    Join-Path $bin "$Name.exe"
 }
 
 # Stop running copies of <name>, or explain how and exit when -Restart was not given.
-function Stop-RepoProcess([string]$Name, [bool]$Restart) {
-    $running = Get-RepoProcess $Name
+function Stop-RepoProcess([string]$Name, [bool]$Restart, [string]$InstanceDir) {
+    $running = Get-RepoProcess $Name $InstanceDir
     if (-not $running) { return }
     if (-not $Restart) {
         Write-Host "$Name is already running (PID $($running.Id -join ', '))." -ForegroundColor Yellow
@@ -66,9 +110,9 @@ function Write-TranscriptionStatus {
 }
 
 # Defaults shared by the daemon and the pilot.
-function Set-RunDefaults {
+function Set-RunDefaults([string]$InstanceDir) {
     if (-not $env:RUST_LOG) {
         $env:RUST_LOG = 'info,whatsapp_rust::pdo=debug,whatsapp_rust::history_sync=debug,whatsapp_rust::message=debug'
     }
-    if (-not $env:WHATSRUST_LOG_DIR) { $env:WHATSRUST_LOG_DIR = Join-Path $RepoRoot 'logs' }
+    if (-not $env:WHATSRUST_LOG_DIR) { $env:WHATSRUST_LOG_DIR = Join-Path (Get-RunDir $InstanceDir) 'logs' }
 }
