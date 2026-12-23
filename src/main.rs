@@ -168,7 +168,7 @@ async fn async_main() -> Result<()> {
                     if qt.is_empty() {
                         format!(" (reply to {})", r.stanza_id)
                     } else {
-                        let preview = if qt.len() > 40 { &qt[..40] } else { qt };
+                        let preview = quote_preview(qt);
                         format!(" (reply to {}: \"{}\")", r.stanza_id, preview)
                     }
                 })
@@ -1610,6 +1610,12 @@ async fn cli_main(args: &[String]) -> Result<()> {
     }
 }
 
+/// First 40 characters of a quoted text. Counts characters, not bytes: slicing at a byte offset
+/// panics inside an accented letter or emoji.
+fn quote_preview(text: &str) -> String {
+    text.chars().take(40).collect()
+}
+
 fn require_args(args: &[String], min: usize, usage: &str) -> Result<()> {
     if args.len() < min {
         anyhow::bail!("usage: whatsrust {usage}");
@@ -1781,6 +1787,16 @@ mod cli_tests {
         let (from_me, sender_jid) = parse_cli_react_args(&args).unwrap();
         assert!(!from_me);
         assert_eq!(sender_jid.as_deref(), Some("alice@s.whatsapp.net"));
+    }
+
+    #[test]
+    fn test_quote_preview_cuts_on_characters() {
+        // Byte 40 falls in the middle of the "ã".
+        let accented = format!("{}ão, amanhã", "a".repeat(39));
+        assert!(!accented.is_char_boundary(40));
+        assert_eq!(quote_preview(&accented), format!("{}ã", "a".repeat(39)));
+        assert_eq!(quote_preview("olá"), "olá");
+        assert_eq!(quote_preview(&"👍".repeat(50)), "👍".repeat(40));
     }
 
     #[test]
