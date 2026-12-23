@@ -405,10 +405,30 @@ impl Db {
         touch_chat(&self.conn, chat_jid, Some(name), 0, None)
     }
 
-    /// Newest message timestamp stored, if any.
-    #[cfg(test)]
-    pub fn newest_timestamp(&self) -> Result<Option<i64>> {
-        Ok(self.conn.query_row("SELECT MAX(timestamp) FROM messages", [], |r| r.get(0))?)
+    /// Newest message timestamp stored up to `now`, if any (a wrong clock can date one later).
+    pub fn newest_timestamp(&self, now: i64) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row("SELECT MAX(timestamp) FROM messages WHERE timestamp <= ?1", params![now], |r| r.get(0))?)
+    }
+
+    /// The last long stop: `(last message before it, when it was last noted)`.
+    pub fn history_gap(&self) -> Result<Option<(i64, i64)>> {
+        let v: Option<String> =
+            self.conn.query_row("SELECT value FROM meta WHERE key = 'history_gap'", [], |r| r.get(0)).optional()?;
+        Ok(v.and_then(|v| {
+            let (since, noted_at) = v.split_once(' ')?;
+            Some((since.parse().ok()?, noted_at.parse().ok()?))
+        }))
+    }
+
+    pub fn set_history_gap(&mut self, since: i64, noted_at: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('history_gap', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![format!("{since} {noted_at}")],
+        )?;
+        Ok(())
     }
 
     /// A stored message with its `edited` and `revoked` flags.
@@ -1487,7 +1507,7 @@ mod tests {
         assert!(chats[0].is_group);
         assert_eq!(chats[1].last_message_at, 100, "older backfill must not move last_message_at back");
         assert_eq!(chats[1].message_count, 2);
-        assert_eq!(db.newest_timestamp().unwrap(), Some(200));
+        assert_eq!(db.newest_timestamp(i64::MAX).unwrap(), Some(200));
         assert_eq!(db.counts().unwrap(), (3, 2, 0));
     }
 

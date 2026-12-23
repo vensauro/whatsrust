@@ -3,7 +3,8 @@
 //! - **Live:** `/api/events` (SSE) `inbound` events become messages, edits and revokes.
 //! - **Backfill:** on start, after every reconnect and every `resync_secs`, page back through `/api/history`
 //!   over the last `backfill_days` and store what is missing: gaps while the stream was down and
-//!   history the bridge adds without a live event (WhatsApp history sync).
+//!   history the bridge adds without a live event (WhatsApp history sync). After a longer stop the
+//!   window reaches back to the last message stored before it (see `Ingest::note_gap`).
 //! - **Names:** DM names come from push names on live events; group names from `/api/groups`.
 
 use std::sync::mpsc::Sender;
@@ -21,6 +22,11 @@ use crate::http::{DaemonClient, SseEvent};
 
 const HISTORY_PAGE: usize = 200;
 const MAX_BACKFILL_PAGES: usize = 1000;
+const DAY: i64 = 86_400;
+/// Re-read this much before the last message known when a gap started: messages can arrive late.
+const GAP_MARGIN_SECS: i64 = DAY;
+/// While messages stay missing, refresh the recorded gap at most this often.
+const GAP_REFRESH_SECS: i64 = 3600;
 
 /// What one inbound event means for the store.
 #[derive(Debug, Clone, PartialEq)]
@@ -283,6 +289,8 @@ impl Ingest {
         }
         match action_for_event(&ev.data, &cfg)? {
             Action::Store(mut m, alias) => {
+                // The first live message after a long stop can come before the next backfill.
+                self.note_gap(&cfg, now_secs())?;
                 if let Some((lid, phone)) = alias {
                     self.learn_alias(&lid, &phone, &cfg)?;
                 }
@@ -307,7 +315,48 @@ impl Ingest {
         }
     }
 
-    /// Page backwards through `/api/history` over the whole `backfill_days` window and store
+    /// Record a gap when the newest stored message is older than the `backfill_days` window (the
+    /// pilot or the daemon was off for long). Must run before anything newer is stored. It is
+    /// kept in the database: WhatsApp delivers the missed messages over some time, newest and
+    /// oldest mixed, and the pilot may restart meanwhile.
+    fn note_gap(&mut self, cfg: &Config, now: i64) -> Result<()> {
+        let Some(newest) = self.db.newest_timestamp(now)? else { return Ok(()) };
+        if newest >= now - i64::from(cfg.ingest.backfill_days) * DAY {
+            return Ok(());
+        }
+        let known = self.db.history_gap()?;
+        if known.is_some_and(|(_, noted_at)| now - noted_at < GAP_REFRESH_SECS) {
+            return Ok(());
+        }
+        // An earlier gap may still be filling: keep the older start.
+        let since = match self.open_gap(cfg, now)? {
+            Some(s) => s.min(newest),
+            None => newest,
+        };
+        if known.is_none_or(|(s, _)| s != since) {
+            info!(days = (now - since) / DAY, "no messages for longer than backfill_days; reading history since then");
+        }
+        self.db.set_history_gap(since, now)
+    }
+
+    /// Start of the gap still being filled. It closes `backfill_days` after it was last noted:
+    /// by then the normal window covers everything since.
+    fn open_gap(&self, cfg: &Config, now: i64) -> Result<Option<i64>> {
+        let keep = i64::from(cfg.ingest.backfill_days.max(1)) * DAY;
+        Ok(self.db.history_gap()?.filter(|(_, noted_at)| now - noted_at < keep).map(|(since, _)| since))
+    }
+
+    /// Oldest timestamp to import: `backfill_days` ago, or further back to cover a gap.
+    fn history_floor(&mut self, cfg: &Config, now: i64) -> Result<i64> {
+        self.note_gap(cfg, now)?;
+        let window = now - i64::from(cfg.ingest.backfill_days) * DAY;
+        Ok(match self.open_gap(cfg, now)? {
+            Some(since) => window.min(since - GAP_MARGIN_SECS),
+            None => window,
+        })
+    }
+
+    /// Page backwards through `/api/history` over the whole window (`history_floor`) and store
     /// anything missing. Returns rows stored.
     ///
     /// The window is re-read every time (inserts are idempotent) because WhatsApp history sync
@@ -315,7 +364,7 @@ impl Ingest {
     /// "newest stored message" is not a safe stopping point.
     pub fn backfill(&mut self) -> Result<usize> {
         let cfg = self.cfg.current();
-        let floor = now_secs() - i64::from(cfg.ingest.backfill_days) * 86_400;
+        let floor = self.history_floor(&cfg, now_secs())?;
         let mut before: Option<i64> = None;
         let mut stored = 0usize;
         for _ in 0..MAX_BACKFILL_PAGES {
@@ -614,6 +663,85 @@ mod tests {
         let mut m = message_from_history(row, &c).unwrap();
         ingest.canonicalize(&mut m, &c).unwrap();
         assert_eq!((m.chat_jid.as_str(), m.sender_jid.as_str()), (phone, phone));
+    }
+
+    fn stored(id: &str, timestamp: i64) -> Message {
+        Message {
+            message_id: id.into(),
+            chat_jid: "1@s.whatsapp.net".into(),
+            sender_jid: "1@s.whatsapp.net".into(),
+            sender_name: None,
+            from_me: false,
+            kind: "text".into(),
+            text: Some("x".into()),
+            media_path: None,
+            transcript: None,
+            timestamp,
+        }
+    }
+
+    #[test]
+    fn history_floor_covers_a_long_stop_until_it_is_filled() {
+        let c = cfg();
+        let mut ingest = Ingest::new(ConfigHandle::fixed(c.clone()), Db::open_in_memory().unwrap()).unwrap();
+        let t = 1_700_000_000;
+        assert_eq!(ingest.history_floor(&c, t).unwrap(), t - 7 * DAY, "first start");
+
+        ingest.db.insert_message(&stored("A", t), Source::Live).unwrap();
+        assert_eq!(ingest.history_floor(&c, t + 3 * DAY).unwrap(), t - 4 * DAY, "short stop: normal window");
+
+        let back = t + 11 * DAY;
+        assert_eq!(ingest.history_floor(&c, back).unwrap(), t - GAP_MARGIN_SECS);
+        // Newer messages do not close the gap: older ones may still be on their way.
+        ingest.db.insert_message(&stored("B", back), Source::Live).unwrap();
+        assert_eq!(ingest.history_floor(&c, back + DAY).unwrap(), t - GAP_MARGIN_SECS);
+        assert_eq!(ingest.history_floor(&c, back + 7 * DAY).unwrap(), back, "filled: normal window again");
+    }
+
+    #[test]
+    fn gap_stays_open_while_the_daemon_is_off() {
+        let c = cfg();
+        let mut ingest = Ingest::new(ConfigHandle::fixed(c.clone()), Db::open_in_memory().unwrap()).unwrap();
+        let t = 1_700_000_000;
+        ingest.db.insert_message(&stored("A", t), Source::Live).unwrap();
+        for day in 8..=30 {
+            assert_eq!(ingest.history_floor(&c, t + day * DAY).unwrap(), t - GAP_MARGIN_SECS, "day {day}");
+        }
+        ingest.db.insert_message(&stored("B", t + 30 * DAY), Source::Live).unwrap();
+        assert_eq!(ingest.history_floor(&c, t + 36 * DAY).unwrap(), t - GAP_MARGIN_SECS);
+    }
+
+    #[test]
+    fn backfill_recovers_a_long_stop_even_after_a_live_message() {
+        use std::io::{Read, Write};
+        let now = now_secs();
+        let row = |id: &str, days: i64| {
+            serde_json::json!({ "chat_jid": "1@s.whatsapp.net", "sender_jid": "1@s.whatsapp.net", "message_id": id,
+                "content_kind": "text", "body_text": "x", "timestamp": now - days * DAY })
+        };
+        let body = serde_json::json!({ "messages": [row("D2", 2), row("D10", 10), row("D40", 40)] }).to_string();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let mut s = s.unwrap();
+                let _ = s.read(&mut [0u8; 4096]);
+                let _ =
+                    write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let mut c = cfg();
+        c.pilot.whatsrust_url = url;
+        let mut ingest = Ingest::new(ConfigHandle::fixed(c), Db::open_in_memory().unwrap()).unwrap();
+        ingest.db.insert_message(&stored("LAST", now - 11 * DAY), Source::Live).unwrap();
+        let live =
+            event(r#"{"type":"text","body":"hi"}"#, "1@s.whatsapp.net", false).replace("1700000000", &now.to_string());
+        assert!(ingest.handle_event(&SseEvent { event: "inbound".into(), id: None, data: live }).unwrap());
+
+        assert_eq!(ingest.backfill().unwrap(), 2);
+        assert!(ingest.db().message("D10").unwrap().is_some(), "older than backfill_days, inside the stop");
+        assert!(ingest.db().message("D40").unwrap().is_none(), "from before the stop");
+        assert_eq!(ingest.backfill().unwrap(), 0, "nothing is stored twice");
     }
 
     #[test]

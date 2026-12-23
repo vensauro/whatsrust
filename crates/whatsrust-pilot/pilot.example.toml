@@ -10,7 +10,7 @@ bind = "127.0.0.1:7280"                     # web UI: http://127.0.0.1:7280; non
 owner_jids = ["5500000000000@s.whatsapp.net"]  # your own JID(s); add your @lid too if you know it
 
 [ingest]
-backfill_days = 7          # history window imported and kept in sync
+backfill_days = 7          # history window kept in sync; after a longer stop it goes back to the last message
 stream_idle_secs = 90      # reconnect if the event stream is silent this long
 resync_secs = 300          # re-read history this often while streaming (catches history sync)
 

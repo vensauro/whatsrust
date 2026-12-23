@@ -70,7 +70,8 @@ pub struct PilotSection {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IngestSection {
-    /// How far back to backfill history on first start.
+    /// How far back to import history and keep it in sync. After a longer stop the pilot goes back
+    /// to the last message it had.
     #[serde(default = "default_backfill_days")]
     pub backfill_days: u32,
     /// Seconds without any SSE data (heartbeats included) before reconnecting.

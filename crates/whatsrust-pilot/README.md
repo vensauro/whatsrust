@@ -39,7 +39,9 @@ only over HTTP and never links the bridge or wa-rs.
    ```
 
    It backfills `ingest.backfill_days` of history, follows the daemon's event stream,
-   triages chats in the background and serves the UI on `pilot.bind`.
+   triages chats in the background and serves the UI on `pilot.bind`. After a stop longer than
+   `backfill_days` it reads history back to the last message it had, as far as the daemon has it;
+   chats idle for more than `triage.max_age_hours` are stored but not triaged by themselves.
 
 `pilot.toml` is reloaded when it changes; no restart needed. A config with errors is
 ignored (the previous one stays in use) and the error shows in the UI.
