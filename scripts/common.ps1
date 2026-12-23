@@ -65,18 +65,33 @@ function Get-RunExe([string]$Name, [string]$ProfileDir, [string]$InstanceDir) {
     $bin = Join-Path $InstanceDir 'bin'
     New-Item -ItemType Directory -Force $bin | Out-Null
     Copy-Item $exe $bin -Force
+    Resume-Autostart $InstanceDir
     Join-Path $bin "$Name.exe"
+}
+
+# While a run script stops, builds and starts an instance, the autostart watcher (watch.ps1) must not
+# start it again. The mark expires by itself in case the script was interrupted.
+function Suspend-Autostart([string]$InstanceDir) {
+    if ($InstanceDir) { Set-Content (Join-Path $InstanceDir 'autostart.hold') 'A run script is working on this instance.' }
+}
+function Resume-Autostart([string]$InstanceDir) {
+    if ($InstanceDir) { Remove-Item (Join-Path $InstanceDir 'autostart.hold') -ErrorAction SilentlyContinue }
+}
+function Test-AutostartHold([string]$InstanceDir) {
+    $hold = Get-Item (Join-Path $InstanceDir 'autostart.hold') -ErrorAction SilentlyContinue
+    [bool]($hold -and ((Get-Date) - $hold.LastWriteTime).TotalMinutes -lt 30)
 }
 
 # Stop running copies of <name>, or explain how and exit when -Restart was not given.
 function Stop-RepoProcess([string]$Name, [bool]$Restart, [string]$InstanceDir) {
     $running = Get-RepoProcess $Name $InstanceDir
-    if (-not $running) { return }
-    if (-not $Restart) {
+    if ($running -and -not $Restart) {
         Write-Host "$Name is already running (PID $($running.Id -join ', '))." -ForegroundColor Yellow
         Write-Host 'Stop it (Ctrl+C in its window) or run again with -Restart.' -ForegroundColor Yellow
         exit 1
     }
+    Suspend-Autostart $InstanceDir
+    if (-not $running) { return }
     Write-Host "Stopping $Name (PID $($running.Id -join ', '))..." -ForegroundColor Yellow
     $running | Stop-Process -Force
     $running | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue
