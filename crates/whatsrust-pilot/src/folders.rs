@@ -281,7 +281,7 @@ pub fn changes_of(cfg: &Config, value: &Value) -> Result<Vec<Change>> {
             "pr" => {
                 let p = cfg.project(&c.path).with_context(|| format!("unknown project {:?}", c.path))?;
                 if !p.pr.enabled {
-                    bail!("project {:?} does not allow pull requests", c.path);
+                    bail!("{}", crate::jobs::pr_is_off(p));
                 }
             }
             "folder" | "write" | "append" | "move" | "delete" => {
@@ -457,6 +457,12 @@ fn stored(changes: &str) -> Result<Vec<Change>> {
     serde_json::from_str(changes).context("reading the stored changes")
 }
 
+/// Store a code change an agent proposed, to be offered to the owner as a `/pr`.
+pub fn propose_pr(db: &mut Db, project: &str, task: &str) -> Result<i64> {
+    let c = Change { action: "pr".into(), path: project.into(), text: task.into(), to: String::new(), seen: None };
+    db.insert_file_changes(&serde_json::to_string(&[c])?)
+}
+
 /// Ask the owner about stored changes, in their own chat.
 pub fn offer(db: &mut Db, cfg: &Config, outbox: &dyn Outbox, id: i64) -> Result<()> {
     let row = db.file_changes(id)?.context("the changes are gone")?;
@@ -566,6 +572,7 @@ pub fn enqueue(db: &mut Db, cfg: &Config, req: &Request<'_>) -> Result<i64> {
         notify_jid: req.notify_jid.map(String::from),
         question: task.into(),
         parent_id: None,
+        request_id: None,
     })
 }
 

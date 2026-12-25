@@ -739,7 +739,7 @@ Commands (replies come here, to your own chat):
 /resume <chat> — summary and open items of a chat (name or number). In a chat: /resume
 /digest [project|unassigned] [24h|3d] — what happened, chats that need you first
 /draft <chat>: <instruction> — draft a reply for you to approve. In a chat: /draft <instruction>
-/requests — what people asked you for; /requests doing|done|drop <number> changes one, /requests all adds the closed ones
+/requests — what people asked you for; /requests doing|done|drop <number> changes one, /requests all adds the closed ones; write *do #3* and an agent works on number 3
 /reminders — what you asked to be reminded of; /reminders cancel <number> drops one
 /morning — the morning summary, now
 /tag <chat> <project|none> — set a chat's project. In a chat: /tag <project>

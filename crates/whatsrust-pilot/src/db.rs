@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS messages (
@@ -138,6 +138,11 @@ const SCHEMA_V6: &str = "
 ALTER TABLE jobs ADD COLUMN branch TEXT;
 ALTER TABLE jobs ADD COLUMN pr_url TEXT;
 ALTER TABLE jobs ADD COLUMN test_status TEXT;   -- passed | failed | none
+";
+
+const SCHEMA_V13: &str = "
+-- The client request a job works on (\"do #3\").
+ALTER TABLE jobs ADD COLUMN request_id INTEGER;
 ";
 
 const SCHEMA_V12: &str = "
@@ -375,6 +380,9 @@ impl Db {
         }
         if version < 12 {
             conn.execute_batch(&format!("BEGIN; {SCHEMA_V12} PRAGMA user_version = 12; COMMIT;"))?;
+        }
+        if version < 13 {
+            conn.execute_batch(&format!("BEGIN; {SCHEMA_V13} PRAGMA user_version = 13; COMMIT;"))?;
         }
         // Only when something changed: writing user_version is a commit that bumps every other
         // connection's `data_version`, which the web UI reads as "the database changed".
@@ -896,8 +904,8 @@ impl Db {
         };
         self.conn.execute(
             "INSERT INTO jobs (kind, project_id, agent_id, chat_jid, requested_by, notify_jid, question,
-                               parent_id, thread_id, session_id, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'queued', ?11)",
+                               parent_id, thread_id, session_id, status, created_at, request_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'queued', ?11, ?12)",
             params![
                 j.kind,
                 j.project_id,
@@ -909,7 +917,8 @@ impl Db {
                 j.parent_id,
                 thread,
                 session,
-                now_secs()
+                now_secs(),
+                j.request_id
             ],
         )?;
         let id = self.conn.last_insert_rowid();
@@ -1816,6 +1825,8 @@ pub struct NewJob {
     pub notify_jid: Option<String>,
     pub question: String,
     pub parent_id: Option<i64>,
+    /// The client request the job works on.
+    pub request_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1850,8 +1861,10 @@ pub struct JobRow {
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
     pub branch: Option<String>,
+    /// One per line when the project has several repositories.
     pub pr_url: Option<String>,
     pub test_status: Option<String>,
+    pub request_id: Option<i64>,
 }
 
 /// How a job ended, for [`Db::finish_job`].
@@ -1864,6 +1877,8 @@ pub struct JobOutcome {
     pub pr_url: Option<String>,
     /// passed | failed | none (fix jobs).
     pub test_status: Option<String>,
+    /// Code change a request needs, to be offered as a `/pr`. Not stored here.
+    pub change: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1887,7 +1902,7 @@ pub struct FileChangesRow {
 
 const JOB_COLUMNS: &str = "id, kind, project_id, agent_id, chat_jid, requested_by, notify_jid, question, parent_id,
     thread_id, session_id, worktree, status, reply, notes, error, draft_id, created_at, started_at, finished_at,
-    branch, pr_url, test_status";
+    branch, pr_url, test_status, request_id";
 
 fn job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
     Ok(JobRow {
@@ -1914,6 +1929,7 @@ fn job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         branch: r.get(20)?,
         pr_url: r.get(21)?,
         test_status: r.get(22)?,
+        request_id: r.get(23)?,
     })
 }
 

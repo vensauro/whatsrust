@@ -649,7 +649,7 @@ async function renderJobs() {
           {},
           clipText(j.question, 80),
           j.chat_name ? h("div", { class: "muted small" }, "chat: " + j.chat_name) : null,
-          j.pr_url ? h("div", { class: "small" }, h("a", { href: j.pr_url, target: "_blank", rel: "noopener noreferrer" }, "pull request")) : null,
+          prUrls(j.pr_url).map((u) => h("div", { class: "small" }, prLink(u, "pull request"))),
         ),
         h("td", { class: "muted small" }, fmtTime(j.created_at)),
         h("td", { class: "num" }, duration(j)),
@@ -677,6 +677,10 @@ async function renderJobs() {
   }
 }
 
+// A job on several repositories opens one pull request for each, one URL per line.
+const prUrls = (s) => (s || "").split("\n").filter(Boolean);
+const prLink = (url, text) => h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, text);
+
 async function renderJob(id) {
   const main = document.getElementById("main");
   try {
@@ -690,12 +694,12 @@ async function renderJob(id) {
     const work = fix || j.kind === "do";
     const TESTS = { passed: "passed", failed: "failed (the PR is a draft)", none: "no test command" };
     const pr = j.pr_url
-      ? h("p", { class: "pr-link" }, "Pull request: ", h("a", { href: j.pr_url, target: "_blank", rel: "noopener noreferrer" }, j.pr_url), h("span", { class: "muted small" }, " · review it on GitHub; the pilot never merges."))
+      ? h("p", { class: "pr-link" }, "Pull request: ", prUrls(j.pr_url).map((u) => [prLink(u, u), " "]), h("span", { class: "muted small" }, " · review it on GitHub; the pilot never merges."))
       : null;
-    const answer = j.reply
+    const answer = j.reply || j.notes
       ? [
-          h("h3", {}, work ? "What the agent did" : "Answer"),
-          h("p", { class: "summary answer" }, j.reply),
+          j.reply ? h("h3", {}, work ? "What the agent did" : "Answer") : null,
+          j.reply ? h("p", { class: "summary answer" }, j.reply) : null,
           j.draft_id && j.chat_jid
             ? h("p", { class: "small" }, "Saved as a draft for ", h("a", { href: `#/chat/${encodeURIComponent(j.chat_jid)}` }, j.chat_name || j.chat_jid), " (not sent).")
             : null,
@@ -726,6 +730,7 @@ async function renderJob(id) {
           ["Asked by", j.requested_by.replace(/^whatsapp:/, "WhatsApp ")],
           j.chat_jid ? ["Chat", j.chat_name || j.chat_jid] : null,
           j.parent_id ? ["Follows", `#${j.parent_id}`] : null,
+          j.request_id ? ["Request", `#${j.request_id}`] : null,
           ["Created", fmtTime(j.created_at)],
           ["Time", duration(j) || "—"],
         ]),
@@ -1314,7 +1319,7 @@ function auditDetail(e) {
       return `/${d.command}${d.args ? " " + clipText(d.args, 80) : ""} · ${d.status}${d.sender ? " · " + d.sender.split("@")[0] : ""}`;
     case "agent":
       return [jobLink(d.job), ` /${d.kind === "fix" ? "pr" : d.kind || "ask"} on ${d.project} with ${d.agent} · ${d.status}`,
-        d.pr ? [" · ", h("a", { href: d.pr, target: "_blank", rel: "noopener noreferrer" }, "pull request")] : null];
+        prUrls(d.pr).map((u) => [" · ", prLink(u, "pull request")])];
     case "files":
       return `${d.action} ${d.path}${d.to ? " → " + d.to : ""} · ${d.status}`;
     case "send":

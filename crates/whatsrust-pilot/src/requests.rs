@@ -18,7 +18,7 @@ use crate::assist::{display_name, sanitize};
 use crate::assistant::fold;
 use crate::config::Config;
 use crate::db::{now_secs, Db, DraftRow, RequestRow};
-use crate::jobs::clip;
+use crate::jobs::{clip, enqueue_request, Request};
 use crate::triage::utc_day;
 
 /// Every status and how it is shown.
@@ -144,6 +144,71 @@ pub fn add(db: &mut Db, chat_jid: &str, text: &str, due: Option<&str>, origin: &
     let id = db.insert_request(chat_jid, &checked_text(text)?, due, "owner")?;
     audit(db, chat_jid, id, "open", origin)?;
     db.request(id)?.context("the request is gone")
+}
+
+/// The project whose agent would work on request `id`: `project` when named, else the chat's.
+/// Fails when nothing can work on it now.
+pub fn check_work(db: &Db, cfg: &Config, id: i64, project: Option<&str>) -> Result<(RequestRow, String)> {
+    let r = db.request(id)?.with_context(|| format!("there is no request #{id}"))?;
+    db.ensure_ai_on(&r.chat_jid)?;
+    if !is_open(&r.status) {
+        bail!("request #{id} is {}; open it again first", label(&r.status));
+    }
+    let of_chat = db.chat(&r.chat_jid)?.and_then(|c| c.project_id);
+    let with_agent = || {
+        let ids: Vec<&str> = cfg.projects.iter().filter(|p| p.agent.is_some()).map(|p| p.id.as_str()).collect();
+        ids.join(", ")
+    };
+    let Some(wanted) = project.filter(|p| !p.trim().is_empty()).map(String::from).or(of_chat) else {
+        bail!("the chat of request #{id} has no project; ask the owner which one it is for: {}", with_agent());
+    };
+    let p = cfg.project(wanted.trim()).with_context(|| format!("unknown project {wanted:?}"))?;
+    if p.agent.is_none() {
+        bail!("{} has no agent; projects with one: {}", p.name, with_agent());
+    }
+    let busy = db
+        .jobs(Some(&r.chat_jid), 50)?
+        .into_iter()
+        .find(|j| j.request_id == Some(id) && matches!(j.status.as_str(), "queued" | "running"));
+    if let Some(j) = busy {
+        bail!("job #{} is already working on request #{id}", j.id);
+    }
+    Ok((r, p.id.clone()))
+}
+
+/// "Do #3": an agent finds out what the request takes. It only reads; the result comes to the
+/// owner as steps, a draft for the person who asked, or a `/pr` that waits for an ok. The
+/// question is made of the stored request and the owner's own words, nothing written by a model
+/// now. Returns what to tell the owner.
+pub fn work(db: &mut Db, cfg: &Config, id: i64, project: Option<&str>, owner_words: &str) -> Result<String> {
+    let (r, project) = check_work(db, cfg, id, project)?;
+    let name = db.chat(&r.chat_jid)?.map_or_else(|| r.chat_jid.clone(), |c| display_name(&c));
+    let due = r.due.as_deref().map(|d| format!(" (due {d})")).unwrap_or_default();
+    let question = format!(
+        "Work on this request, which came from the WhatsApp chat {name}: {}{due}\nThe owner's words about it now: {}",
+        r.text,
+        clip(owner_words.trim(), 2000)
+    );
+    let me = cfg.self_chat();
+    let req = Request {
+        project: Some(&project),
+        question: &question,
+        chat_jid: Some(&r.chat_jid),
+        // Not the owner's: the request comes from the contact's messages.
+        requested_by: "request",
+        notify_jid: Some(&me),
+        parent: None,
+    };
+    let job = enqueue_request(db, cfg, &req, id)?;
+    if r.status == "open" {
+        update(db, id, Some("doing"), None, None, "assistant")?;
+    }
+    let title = cfg.project(&project).map_or(project.as_str(), |p| p.name.as_str());
+    Ok(format!(
+        "▶️ Job #{job}: the {title} agent is looking into *#{id}* {}\nIt only reads. If it needs a code change, I ask \
+         you first. /cancel {job} to stop.",
+        r.text
+    ))
 }
 
 /// Fail on values [`update`] and [`add`] would refuse.

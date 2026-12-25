@@ -665,6 +665,7 @@ fn job_json(db: &Db, cfg: &Config, j: &crate::db::JobRow) -> Result<Value> {
         "branch": j.branch,
         "pr_url": j.pr_url,
         "test_status": j.test_status,
+        "request_id": j.request_id,
     }))
 }
 

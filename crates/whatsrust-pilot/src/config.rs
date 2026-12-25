@@ -226,7 +226,7 @@ pub struct Project {
     pub repos: Vec<PathBuf>,
     /// Run agent jobs inside WSL: `workdir` is a `\\wsl.localhost\<distro>\...` path, the
     /// worktrees are made by the distro's git under `jobs.wsl_worktree_dir` and the agent CLI
-    /// runs there (its Linux install and login). `/ask` only.
+    /// runs there (its Linux install and login).
     #[serde(default)]
     pub wsl: bool,
     /// Paths inside `workdir` linked (symlinks, not copies) into every job checkout, e.g.
@@ -726,9 +726,6 @@ impl Config {
                     ));
                 }
             }
-            if p.pr.enabled && !p.repos.is_empty() {
-                errors.push(format!("projects {:?}: pr.enabled is not supported with repos", p.id));
-            }
             for l in &p.link {
                 if l.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
                     errors.push(format!(
@@ -741,17 +738,12 @@ impl Config {
             if !p.link.is_empty() && !p.wsl {
                 errors.push(format!("projects {:?}: link is only supported with wsl = true", p.id));
             }
-            if p.wsl {
-                if crate::wsl::split_unc(&p.workdir).is_none() {
-                    errors.push(format!(
-                        "projects {:?}: wsl = true needs a workdir like \\\\wsl.localhost\\<distro>\\home\\... (got {})",
-                        p.id,
-                        p.workdir.display()
-                    ));
-                }
-                if p.pr.enabled {
-                    errors.push(format!("projects {:?}: pr.enabled (/pr) is not supported with wsl yet", p.id));
-                }
+            if p.wsl && crate::wsl::split_unc(&p.workdir).is_none() {
+                errors.push(format!(
+                    "projects {:?}: wsl = true needs a workdir like \\\\wsl.localhost\\<distro>\\home\\... (got {})",
+                    p.id,
+                    p.workdir.display()
+                ));
             }
         }
         let wdir = &self.jobs.wsl_worktree_dir;
@@ -832,7 +824,7 @@ impl Config {
                     p.id
                 ));
             }
-            if p.pr.enabled && !p.workdir.join(".git").exists() {
+            if p.pr.enabled && p.repos.is_empty() && !p.workdir.join(".git").exists() {
                 errors.push(format!(
                     "projects {:?}: pr.enabled but {} is not a git repository",
                     p.id,
@@ -939,7 +931,8 @@ impl Config {
     pub fn full_access_allowed(&self, requested_by: &str, chat_jid: Option<&str>) -> bool {
         match requested_by {
             "ui" => true,
-            "auto" => chat_jid.is_some_and(|c| self.trusted(c).is_some()),
+            // `request`: the owner started it, but the text comes from the contact's messages.
+            "auto" | "request" => chat_jid.is_some_and(|c| self.trusted(c).is_some()),
             other => other.strip_prefix("whatsapp:").is_some_and(|j| self.is_owner(j)),
         }
     }
@@ -1303,7 +1296,9 @@ workdir = \".\"
         let err = |extra: &str| Config::parse(&project(extra)).unwrap_err().to_string();
         assert!(err("link = [\".env\"]").contains("only supported with wsl"));
         assert!(err("wsl = true\nlink = [\"../x\"]").contains("relative path inside workdir"));
-        assert!(err("wsl = true\nagent = \"a\"\npr = { enabled = true }").contains("not supported with wsl"));
+        let agent = "[[agents]]\nid = \"a\"\nkind = \"claude\"";
+        let pr = project(&format!("wsl = true\nagent = \"a\"\npr = {{ enabled = true }}\n{agent}"));
+        assert!(Config::parse(&pr).unwrap().projects[0].pr.enabled);
         let windows = format!("{MINIMAL}\n[[projects]]\nid = \"app\"\nname = \"App\"\nworkdir = \"C:/code/app\"\nwsl = true\n");
         assert!(Config::parse(&windows).unwrap_err().to_string().contains("wsl.localhost"));
         let bad_dir = format!("{}\n[jobs]\nwsl_worktree_dir = \"tmp/jobs\"\n", project("wsl = true"));

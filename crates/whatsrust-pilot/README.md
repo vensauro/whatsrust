@@ -144,6 +144,20 @@ itself: check the chat first.
 
 Turn it off, or keep only the drafts you ask for, under `[assistant]` in `pilot.toml` or in Settings.
 
+## Doing a request
+
+*do #3* (or "faz o #3") in your own chat puts the project's agent on request 3 of the list. The
+project is the one of the chat; name another if you need to. The agent only reads, and comes back
+with one of these:
+
+- **a code change:** the pilot shows the task and opens a pull request after your *ok* (when
+  "Allow /pr" is on for the project);
+- **a message for the person who asked:** a draft, sent only after your *ok*;
+- **no code needed:** the steps, for you to do it in the product.
+
+The request becomes "in progress". An agent with `full_access` gets it here only when the chat is in
+`[[trusted]]`, because the request comes from the contact's words.
+
 ## Files and folders
 
 In your own chat you can also ask for files: "create the folder ana in entregas with a note about the
@@ -228,19 +242,22 @@ projects = ["trilhai", "iflowlab"]
 ```
 
 A project can span several repositories: set `workdir` to their parent folder and list them
-in `repos = ["backend", "frontend"]`. Each job then gets a folder with one worktree per repo
-(`/pr` is not available for such projects).
+in `repos = ["backend", "frontend"]`. Each job then gets a folder with one worktree per repo.
+`/pr` opens one pull request for each repo that changed; `pr.base` is the same for all, and
+`pr.test_command` runs in the parent folder (`cd backend && npm test`).
 
 ### Projects in WSL
 
 For a project that lives in WSL, set `wsl = true` and give `workdir` as its
-`\\wsl.localhost\<distro>\...` path. Each `/ask` job then runs inside the distro:
+`\\wsl.localhost\<distro>\...` path. Each `/ask` and `/pr` job then runs inside the distro:
 
 - the distro's own git makes the throwaway worktree under `jobs.wsl_worktree_dir`
   (default `/tmp/whatsrust-pilot-jobs`);
 - the agent CLI starts through `wsl.exe` and your login shell, so it is the Linux install of
   the CLI, logged in inside WSL, with your Linux tools on `PATH`. It runs under `timeout`, and
   cancel stops the Linux process too;
+- `/pr` also uses the distro's git and `gh`, with the logins you have there, and runs
+  `test_command` in the same login shell;
 - `link = ["node_modules", ".env"]` symlinks those paths from your working copy into the
   worktree, so the agent can run the project's own scripts. With `repos`, link per repo
   (`"backend/.env"`). Cleanup removes the links, never what they point to.
@@ -256,8 +273,10 @@ agent = "claude"
 ```
 
 A linked `.env` gives the agent your real credentials: with `full_access` it will use them
-(databases, APIs). Prefer a `.env` with a read-only database user. `/pr` does not run in
-WSL yet.
+(databases, APIs). Prefer a `.env` with a read-only database user. In `/pr` jobs a linked file is a
+copy, so an edit does not reach yours, but the credentials in it are the real ones, also for
+`test_command`. The pilot refuses to push a change that includes a linked path; it cannot notice a
+secret copied into another file, so read the pull request.
 
 ### Full access (opt-in)
 

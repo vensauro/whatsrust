@@ -76,6 +76,10 @@ you change a waiting draft, repeat its file and request.
 one (only the fields that change; an empty due clears it), {\"chat\": \"<jid>\", \"text\": \"...\", \"due\": \"...\"} adds one. \
 Only when the owner says so. The owner is shown each change, so do not repeat it in the reply. Do not mark as \
 delivered what a draft is about to deliver: that happens by itself.
+- working on a request: when the owner tells you to do one (\"do #3\", \"faz o #3\"), return in requests \
+{\"id\": 3, \"work\": true}, with \"project\": \"<id>\" only when they name another one than its chat's. An agent then looks into it \
+and comes back with the steps, a message for the person, or a code change the owner approves. Use this and not a \
+\"pr\" for requests from the list. Not when they say they are doing it themselves: that is the status doing.
 - reminders: {\"text\": \"...\", \"at\": \"YYYY-MM-DD HH:MM\", \"repeat\": \"daily|weekdays|weekly\"} sets one (repeat only \
 when asked), {\"id\": 2, \"at\": \"...\"} changes one (only the fields that change; an empty repeat stops repeating), \
 {\"id\": 2, \"cancel\": true} drops one. Only when the owner asks to be reminded. The text is what the owner will read \
@@ -160,7 +164,7 @@ pub fn answer(
                     .iter()
                     .map(|d| db.insert_draft_with(&d.jid, None, &d.text, "assistant", Some(text), &d.extra))
                     .collect::<Result<Vec<_>>>()?;
-                let changes = apply_changes(db, &changes)?;
+                let changes = apply_changes(db, cfg, &changes, text)?;
                 let (files, file_changes) = folders::start(db, cfg, files)?;
                 let parts = [reply, changes, files];
                 let reply = parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
@@ -192,7 +196,11 @@ fn context(db: &Db, cfg: &Config, message_id: &str, offset: i64) -> Result<Strin
         out.push_str("\nProjects:\n");
         for p in &cfg.projects {
             let about = p.description.as_deref().map(|d| format!(" | {d}")).unwrap_or_default();
-            let agent = if p.agent.is_some() { "" } else { " | no agent" };
+            let agent = match (p.agent.is_some(), p.pr.enabled) {
+                (false, _) => " | no agent",
+                (true, false) => " | pull requests off",
+                (true, true) => "",
+            };
             out.push_str(&format!("- {} | {}{about}{agent}\n", p.id, p.name));
         }
     }
@@ -455,10 +463,31 @@ fn drafts_of(db: &Db, cfg: &Config, value: &Value) -> Result<Vec<NewDraft>> {
 
 /// A change to the requests or the reminders: an existing one by id, or a new one.
 enum Change {
-    Update { id: i64, status: Option<String>, text: Option<String>, due: Option<String> },
-    Add { jid: String, text: String, due: Option<String> },
-    Remind { id: Option<i64>, text: Option<String>, at: Option<String>, repeat: Option<String> },
-    Forget { id: i64 },
+    Update {
+        id: i64,
+        status: Option<String>,
+        text: Option<String>,
+        due: Option<String>,
+    },
+    Add {
+        jid: String,
+        text: String,
+        due: Option<String>,
+    },
+    Remind {
+        id: Option<i64>,
+        text: Option<String>,
+        at: Option<String>,
+        repeat: Option<String>,
+    },
+    Forget {
+        id: i64,
+    },
+    /// Let an agent work on a request.
+    Work {
+        id: i64,
+        project: Option<String>,
+    },
 }
 
 /// The final answer's changes to requests and reminders, all checked before any is stored.
@@ -467,6 +496,16 @@ fn changes_of(db: &Db, cfg: &Config, value: &Value) -> Result<Vec<Change>> {
     for c in value.get("requests").and_then(Value::as_array).into_iter().flatten() {
         let field = |k: &str| c.get(k).and_then(Value::as_str).map(str::to_string);
         let (status, text, due) = (field("status"), field("text"), field("due"));
+        if c.get("work").and_then(Value::as_bool) == Some(true) {
+            let id = c.get("id").and_then(Value::as_i64).context("work needs the id of a request")?;
+            let project = field("project");
+            requests::check_work(db, cfg, id, project.as_deref())?;
+            if out.iter().any(|c| matches!(c, Change::Work { .. })) {
+                bail!("an agent can start on one request per message; ask the owner which one goes first");
+            }
+            out.push(Change::Work { id, project });
+            continue;
+        }
         requests::check(status.as_deref().unwrap_or("open"), due.as_deref())?;
         if let Some(t) = &text {
             requests::checked_text(t)?;
@@ -507,7 +546,7 @@ fn changes_of(db: &Db, cfg: &Config, value: &Value) -> Result<Vec<Change>> {
 }
 
 /// Store the changes and say what each one did.
-fn apply_changes(db: &mut Db, changes: &[Change]) -> Result<String> {
+fn apply_changes(db: &mut Db, cfg: &Config, changes: &[Change], owner_words: &str) -> Result<String> {
     let today = requests::today(db)?;
     let mut lines = Vec::new();
     for c in changes {
@@ -523,6 +562,10 @@ fn apply_changes(db: &mut Db, changes: &[Change]) -> Result<String> {
                     None => agenda::add(db, text.unwrap_or(""), at.unwrap_or(""), repeat)?,
                 };
                 lines.push(format!("⏰ {}", agenda::line(&r)));
+                continue;
+            }
+            Change::Work { id, project } => {
+                lines.push(requests::work(db, cfg, *id, project.as_deref(), owner_words)?);
                 continue;
             }
             Change::Forget { id } => {
@@ -768,6 +811,37 @@ mod tests {
         assert_eq!(looping.seen.lock().unwrap().len(), MAX_STEPS);
         let note = Script::new(vec![json!({"reply": "", "drafts": []})]);
         assert_eq!(ask(&mut db, &cfg, &note, "leite, pão, café").unwrap(), Answer::default());
+    }
+
+    #[test]
+    fn an_agent_works_on_a_request_without_full_access_until_the_owner_approves_a_change() {
+        let (mut db, cfg) = setup();
+        let r = requests::add(&mut db, LISE, "Card de contato na trilha", None, "test").unwrap();
+        let work = json!({"requests": [{"id": r.id, "work": true}], "reply": ""});
+        // The chat has no project: nothing starts until the owner names one.
+        let llm = Script::new(vec![work, json!({"reply": "Which project?"})]);
+        ask(&mut db, &cfg, &llm, "faz o #1").unwrap();
+        assert!(llm.last().contains("has no project; ask the owner which one it is for: app"), "{}", llm.last());
+        assert!(db.jobs(None, 10).unwrap().is_empty());
+
+        let work = json!({"requests": [{"id": r.id, "work": true, "project": "app"}], "reply": ""});
+        let a = ask(&mut db, &cfg, &Script::new(vec![work.clone()]), "faz o #1 no app, sem pontos").unwrap();
+        assert!(a.reply.contains("Job #1: the App agent is looking into *#1*"), "{}", a.reply);
+        let job = db.jobs(None, 10).unwrap().remove(0);
+        assert_eq!((job.kind.as_str(), job.request_id, job.chat_jid.as_deref()), ("ask", Some(r.id), Some(LISE)));
+        assert!(job.question.contains("Card de contato na trilha") && job.question.contains("sem pontos"));
+        assert!(!cfg.full_access_allowed(&job.requested_by, job.chat_jid.as_deref()), "not a trusted chat");
+        assert_eq!(db.request(r.id).unwrap().unwrap().status, "doing");
+
+        // Once at a time, and not after it is closed.
+        let llm = Script::new(vec![work.clone(), json!({"reply": "Already on it."})]);
+        ask(&mut db, &cfg, &llm, "faz o #1 no app").unwrap();
+        assert!(llm.last().contains("already working on request #1"), "{}", llm.last());
+        requests::update(&mut db, r.id, Some("delivered"), None, None, "test").unwrap();
+        let llm = Script::new(vec![work, json!({"reply": "It is closed."})]);
+        ask(&mut db, &cfg, &llm, "faz o #1 no app").unwrap();
+        assert!(llm.last().contains("open it again first"), "{}", llm.last());
+        assert_eq!(db.jobs(None, 10).unwrap().len(), 1);
     }
 
     #[test]
