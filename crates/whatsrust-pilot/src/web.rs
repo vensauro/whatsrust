@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use tracing::{debug, info, warn};
 
 use crate::config::{bare_jid, normalize_jid, Config, ConfigHandle};
-use crate::db::{now_secs, ChatRow, Db, DraftRow, Message, ProjectSource, Source, SummaryRow};
+use crate::db::{now_secs, ChatRow, Db, DraftRow, ProjectSource, SummaryRow};
 use crate::http::DaemonClient;
 use crate::jobs::Request as JobRequest;
 use crate::triage::{utc_day, Outcome, Triage};
@@ -757,40 +757,10 @@ pub fn send_draft(db: &mut Db, cfg: &Config, body: &Value) -> Result<Response> {
         }
     }
     let client = DaemonClient::new(&cfg.pilot.whatsrust_url, cfg.whatsrust_token())?;
-    let message_id = match client.send_text(&jid, text) {
-        Ok(id) => id,
-        Err(e) => {
-            let error = format!("{e:#}");
-            db.audit_send_failure(&jid, "ui", &error, text, json!({ "draft_id": draft_id }))?;
-            return Ok(Response::error(502, format!("send failed: {error}")));
-        }
-    };
-    db.insert_message(
-        &Message {
-            message_id: message_id.clone(),
-            chat_jid: jid.clone(),
-            sender_jid: cfg.self_chat(),
-            sender_name: None,
-            from_me: true,
-            kind: "text".into(),
-            text: Some(text.to_string()),
-            media_path: None,
-            transcript: None,
-            timestamp: now_secs(),
-        },
-        Source::Pilot,
-    )?;
-    if let Some(id) = draft_id {
-        db.mark_draft_sent(id, text, &message_id)?;
-    }
-    db.mark_seen(&jid, now_secs())?;
-    db.audit(
-        "send",
-        Some(&jid),
-        &json!({ "draft_id": draft_id, "message_id": message_id, "chars": text.chars().count() }),
-    )?;
-    info!(chat = %jid, draft = ?draft_id, "message sent from the UI");
-    Ok(Response::ok(json!({ "ok": true, "message_id": message_id })))
+    Ok(match crate::approvals::send_message(db, cfg, &client, &jid, text, draft_id, "ui") {
+        Ok(message_id) => Response::ok(json!({ "ok": true, "message_id": message_id })),
+        Err(e) => Response::error(502, format!("{e:#}")),
+    })
 }
 
 /// The effective config, without secrets.
@@ -856,6 +826,7 @@ pub fn settings_json(cfg: &Config, handle: &ConfigHandle) -> Value {
             "ask_timeout_secs": cfg.jobs.ask_timeout_secs,
             "fix_timeout_secs": cfg.jobs.fix_timeout_secs,
         },
+        "assistant": { "enabled": cfg.assistant.enabled, "offer_drafts": cfg.assistant.offer_drafts },
         "editable": handle.path().is_some(),
         "commands": crate::config::COMMANDS,
         "agent_kinds": crate::config::AGENT_KINDS,

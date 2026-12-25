@@ -1065,6 +1065,11 @@ async function renderSettings() {
           field("Max age (h)", numberInput("max_age_hours", s.triage.max_age_hours, { min: 1 })),
           field("Context messages", numberInput("context_messages", s.triage.context_messages, { min: 1 })),
         ])),
+        h("h3", {}, "WhatsApp assistant"),
+        card(s.assistant.enabled ? "On" : "Off", "talk to the pilot in your own chat", sectionForm("assistant", [
+          checkbox("enabled", s.assistant.enabled, "Answer what I write in my own chat, and send a draft when I reply ok"),
+          checkbox("offer_drafts", s.assistant.offer_drafts, "Also show there the drafts the pilot writes by itself"),
+        ])),
         h("h3", {}, "Agent jobs"),
         card(`${s.jobs.max_concurrent} at a time`, `ask ${s.jobs.ask_timeout_secs}s · fix ${s.jobs.fix_timeout_secs}s`, sectionForm("jobs", [
           field("Jobs at the same time", numberInput("max_concurrent", s.jobs.max_concurrent, { min: 1, max: 8 })),

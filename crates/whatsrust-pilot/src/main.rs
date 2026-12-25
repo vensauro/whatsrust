@@ -5,7 +5,9 @@
 //! OpenAI-compatible LLM. Serves the web UI on `pilot.bind`. Runs `/ask` agent jobs.
 
 mod agents;
+mod approvals;
 mod assist;
+mod assistant;
 mod commands;
 mod config;
 mod db;

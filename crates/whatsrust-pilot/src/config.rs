@@ -41,6 +41,8 @@ pub struct Config {
     pub trusted: Vec<Trusted>,
     #[serde(default)]
     pub jobs: JobsSection,
+    #[serde(default)]
+    pub assistant: AssistantSection,
     /// Folder of the config file; `.env` is looked up here (then in the working directory).
     #[serde(skip)]
     pub base_dir: PathBuf,
@@ -338,6 +340,24 @@ impl Default for JobsSection {
             fix_timeout_secs: default_fix_timeout(),
             wsl_worktree_dir: default_wsl_worktree_dir(),
         }
+    }
+}
+
+/// Talking to the pilot in the owner's own chat, and approving drafts there.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantSection {
+    /// Answer plain messages in the owner's own chat, and take "ok"/"no" for drafts there.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Also show drafts the pilot wrote by itself (automation 2 and 3) in that chat.
+    #[serde(default = "default_true")]
+    pub offer_drafts: bool,
+}
+
+impl Default for AssistantSection {
+    fn default() -> Self {
+        Self { enabled: true, offer_drafts: true }
     }
 }
 

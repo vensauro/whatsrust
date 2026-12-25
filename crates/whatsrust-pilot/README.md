@@ -5,8 +5,10 @@ through the daemon's REST API and adds:
 
 - **Triage**: each chat gets a project, a rolling summary, open items and an intent
   (needs reply, question, change request), using a cheap LLM (Gemini by default).
-- **Drafts**: suggested replies you edit and approve in the web UI. Nothing goes to a
-  contact without your *Approve & Send*.
+- **Assistant**: write to it in your own chat ("Message yourself"), in plain words. It looks
+  things up in your chats and writes messages for you.
+- **Drafts**: suggested replies you approve with an *ok* on WhatsApp or in the web UI. Nothing
+  goes to a contact without your approval.
 - **WhatsApp commands**: `/resume`, `/digest`, `/ask`, `/fix`... sent from your own WhatsApp,
   answered in your own chat ("Message yourself").
 - **Agent jobs**: `/ask` runs a coding agent read-only on a project and returns its answer;
@@ -95,6 +97,27 @@ pr = { enabled = true, base = "main", test_command = "npm test" }   # only for /
 
 `/fix` also needs `git` with push access to `origin` and the GitHub CLI (`gh auth login`).
 
+## Talking to it
+
+Write in your own chat, or send a voice message there (if the daemon transcribes audio):
+
+- "what did Lise ask this week?", "who is waiting for me?", "who talked about the invoice?"
+- "tell Ana I'll send it tomorrow": it writes the message and shows it to you as a draft.
+- "ask the shop agent if we support PDF export": a read-only agent answers later.
+
+It remembers the last two days of that chat. Notes you keep for yourself get no answer. It
+does not see chats with AI off. Each message costs a few LLM calls (six at most) and counts
+towards `llm.max_daily_tokens`; at the cap it stops answering, but commands and *ok* still work.
+
+**Approving drafts.** A draft comes as "Draft #12 for *Ana*" with its whole text. Answer *ok* (or
+*sim*, *envia*, 👍) to send it, *no* (or *não*) to drop it, or say what to change to get a new one.
+The model never reads this answer: only a message that is nothing but the *ok* sends, and
+only the text you were shown. When it is not clear which draft you mean, the pilot asks;
+*ok 12*, or replying to the draft's message, always is. If someone wrote in that chat after the draft,
+it tells you first.
+
+Turn it off, or keep only the drafts you ask for, under `[assistant]` in `pilot.toml` or in Settings.
+
 ## Commands
 
 Send them from your own WhatsApp, in any chat. Replies come to your own chat.
@@ -104,7 +127,7 @@ Send them from your own WhatsApp, in any chat. Replies come to your own chat.
 | `/resume <chat>` | summary and open items of a chat (name or number); in a chat: `/resume` |
 | `/digest [project\|unassigned] [24h\|3d]` | what happened, chats that need you first |
 | `/ai off <chat>`, `/ai on <chat>`, `/ai` | keep AI out of a chat, let it back in, list them (owner only). Off means no summaries, digest, drafts or agents, even on demand; messages are still stored. Same switch in the chat's page: "Turn AI off" |
-| `/draft <chat>: <instruction>` | draft a reply to approve in the UI; in a chat: `/draft <instruction>` |
+| `/draft <chat>: <instruction>` | draft a reply to approve; in a chat: `/draft <instruction>` |
 | `/tag <chat> <project\|none>` | set a chat's project; in a chat: `/tag <project>` |
 | `/ask <project> <question>` | read-only agent answer; in a chat the answer is also saved as a draft |
 | `/ask #<job> <question>` | follow up on an answer |
@@ -128,7 +151,8 @@ Per project, `automation` sets how much happens without you asking:
 | 2 | + a suggested reply draft when a chat needs one |
 | 3 | + a read-only agent answer for project questions, saved as a draft |
 
-Drafts are never sent automatically.
+Drafts are never sent automatically. Those of levels 2 and 3 are also shown in your own chat, for
+your *ok* (`assistant.offer_drafts`).
 
 ## Trusted contacts and groups
 
@@ -216,7 +240,7 @@ a variable holding a token and open the UI once with `/?token=<token>`; it then 
 cookie. The UI rejects requests with a foreign
 `Host` header (DNS rebinding) and POSTs without its own header (CSRF).
 
-**Settings** edits projects, senders, agents and the `[llm]`, `[triage]` and `[jobs]`
+**Settings** edits projects, senders, agents and the `[llm]`, `[triage]`, `[assistant]` and `[jobs]`
 sections, saving to `pilot.toml` with comments kept. A change is validated before it is
 written. `[pilot]` and agent `command` lines can only be changed in the file.
 

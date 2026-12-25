@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS messages (
@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS drafts (
     text             TEXT NOT NULL,
     source           TEXT NOT NULL,           -- llm (triage) | llm:ui | llm:command
     instruction      TEXT,                    -- what the owner asked for, if anything
-    status           TEXT NOT NULL,           -- pending | sent | discarded | superseded
+    status           TEXT NOT NULL,           -- pending | sending | sent | discarded | superseded
     created_at       INTEGER NOT NULL,
     updated_at       INTEGER NOT NULL,
     sent_message_id  TEXT,
@@ -138,6 +138,12 @@ const SCHEMA_V6: &str = "
 ALTER TABLE jobs ADD COLUMN branch TEXT;
 ALTER TABLE jobs ADD COLUMN pr_url TEXT;
 ALTER TABLE jobs ADD COLUMN test_status TEXT;   -- passed | failed | none
+";
+
+const SCHEMA_V9: &str = "
+-- A draft shown in the owner's own chat, where an 'ok' sends it.
+ALTER TABLE drafts ADD COLUMN offered_at INTEGER;
+ALTER TABLE drafts ADD COLUMN offer_message_id TEXT;
 ";
 
 const SCHEMA_V8: &str = "
@@ -271,7 +277,11 @@ impl Db {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection) -> Result<Self> {
+        // Take the write lock at the start of a transaction. A transaction that reads first and
+        // writes later fails at once with "database is locked" when another connection is
+        // writing, whatever the busy timeout.
+        conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         // Setting journal_mode counts as a change for other connections' `data_version`
         // even when it is already WAL, which made every web request look like a write.
         let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
@@ -307,6 +317,9 @@ impl Db {
         }
         if version < 8 {
             conn.execute_batch(&format!("BEGIN; {SCHEMA_V8} PRAGMA user_version = 8; COMMIT;"))?;
+        }
+        if version < 9 {
+            conn.execute_batch(&format!("BEGIN; {SCHEMA_V9} PRAGMA user_version = 9; COMMIT;"))?;
         }
         // Only when something changed: writing user_version is a commit that bumps every other
         // connection's `data_version`, which the web UI reads as "the database changed".
@@ -439,7 +452,6 @@ impl Db {
     }
 
     /// A stored message with its `edited` and `revoked` flags.
-    #[cfg(test)]
     pub fn message(&self, message_id: &str) -> Result<Option<(Message, bool, bool)>> {
         Ok(self
             .conn
@@ -1050,6 +1062,124 @@ impl Db {
         Ok(())
     }
 
+    /// Record that the draft was shown in the owner's own chat.
+    pub fn mark_draft_offered(&mut self, id: i64, message_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE drafts SET offered_at = ?2, offer_message_id = ?3 WHERE id = ?1",
+            params![id, now_secs(), message_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn draft_by_offer(&self, message_id: &str) -> Result<Option<DraftRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {DRAFT_COLUMNS} FROM drafts WHERE offer_message_id = ?1"),
+                params![message_id],
+                draft_row,
+            )
+            .optional()?)
+    }
+
+    /// Drafts shown to the owner that still wait for an answer, oldest first.
+    pub fn offered_drafts(&self) -> Result<Vec<DraftRow>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {DRAFT_COLUMNS} FROM drafts WHERE status = 'pending' AND offered_at IS NOT NULL ORDER BY id"
+        ))?;
+        let rows = stmt.query_map([], draft_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Take a pending draft for sending. `false` when someone else took it or it is gone.
+    pub fn claim_draft(&mut self, id: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE drafts SET status = 'sending', updated_at = ?2 WHERE id = ?1 AND status = 'pending'",
+            params![id, now_secs()],
+        )? > 0)
+    }
+
+    /// Give back a claimed draft that could not be sent, unless a newer one took its place.
+    pub fn release_draft(&mut self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE drafts SET updated_at = ?2, status = CASE WHEN EXISTS(
+                 SELECT 1 FROM drafts n WHERE n.chat_jid = drafts.chat_jid AND n.status = 'pending'
+             ) THEN 'superseded' ELSE 'pending' END
+             WHERE id = ?1 AND status = 'sending'",
+            params![id, now_secs()],
+        )?;
+        Ok(())
+    }
+
+    // ---- assistant ----------------------------------------------------------------------
+
+    /// Seconds to add to UTC for this computer's local time.
+    pub fn local_offset_secs(&self) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT CAST(strftime('%s', 'now', 'localtime') AS INTEGER) - CAST(strftime('%s', 'now') AS INTEGER)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Chats with messages after `since_ts`, newest first.
+    pub fn inbox_chats(&self, since_ts: i64) -> Result<Vec<ChatRow>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {CHAT_COLUMNS} FROM chats WHERE last_message_at > ?1 ORDER BY last_message_at DESC"
+        ))?;
+        let rows = stmt.query_map(params![since_ts], chat_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Conversation after `since_ts` in every chat with AI on, newest first, without deleted
+    /// messages.
+    pub fn visible_messages(&self, since_ts: i64) -> Result<Vec<Message>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT message_id, chat_jid, sender_jid, sender_name, from_me, kind, text, media_path, timestamp,
+                    transcript
+             FROM messages
+             WHERE timestamp > ?1 AND revoked = 0 AND {NOT_CONVERSATION}
+               AND chat_jid NOT IN (SELECT chat_jid FROM chats WHERE ai_off = 1)
+             ORDER BY timestamp DESC, rowid DESC"
+        ))?;
+        let rows = stmt.query_map(params![since_ts], message_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// The newest `limit` messages of the owner's own chat, oldest first, commands and pilot
+    /// messages included (`true` = sent by the pilot).
+    pub fn self_history(&self, chat_jid: &str, since_ts: i64, limit: usize) -> Result<Vec<(Message, bool)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT message_id, chat_jid, sender_jid, sender_name, from_me, kind, text, media_path, timestamp,
+                    transcript, message_id IN (SELECT message_id FROM bot_messages) AS bot
+             FROM messages WHERE chat_jid = ?1 AND timestamp > ?2 AND revoked = 0
+             ORDER BY timestamp DESC, rowid DESC LIMIT ?3",
+        )?;
+        let rows =
+            stmt.query_map(params![chat_jid, since_ts, limit as i64], |r| Ok((message_row(r)?, r.get("bot")?)))?;
+        let mut rows = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    /// The last message the pilot sent to this chat.
+    pub fn last_bot_message(&self, chat_jid: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT message_id FROM bot_messages WHERE chat_jid = ?1 ORDER BY rowid DESC LIMIT 1",
+                params![chat_jid],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Forget that a message was handled as a command, so it counts as a note to self again.
+    pub fn unclaim_command(&mut self, message_id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM commands WHERE message_id = ?1", params![message_id])?;
+        Ok(())
+    }
+
     // ---- commands, bot messages, audit --------------------------------------------------
 
     /// Record a command message. Returns `false` if it was seen before (never run twice).
@@ -1334,9 +1464,13 @@ pub struct DraftRow {
     pub instruction: Option<String>,
     pub status: String,
     pub created_at: i64,
+    /// When it was shown in the owner's own chat, and by which message.
+    pub offered_at: Option<i64>,
+    pub offer_message_id: Option<String>,
 }
 
-const DRAFT_COLUMNS: &str = "id, chat_jid, reply_to, text, source, instruction, status, created_at";
+const DRAFT_COLUMNS: &str = "id, chat_jid, reply_to, text, source, instruction, status, created_at, offered_at,
+    offer_message_id";
 
 fn draft_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DraftRow> {
     Ok(DraftRow {
@@ -1348,6 +1482,8 @@ fn draft_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DraftRow> {
         instruction: r.get(5)?,
         status: r.get(6)?,
         created_at: r.get(7)?,
+        offered_at: r.get(8)?,
+        offer_message_id: r.get(9)?,
     })
 }
 
@@ -1715,6 +1851,43 @@ mod tests {
 #[cfg(test)]
 mod data_version_tests {
     use super::*;
+
+    // Ingest, triage, commands and the UI all write at the same time.
+    #[test]
+    fn concurrent_writers_wait_for_each_other() {
+        let dir = std::env::temp_dir().join(format!("pilot-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.db");
+        Db::open(&path).unwrap();
+        let writers: Vec<_> = (0..4)
+            .map(|w| {
+                let mut db = Db::open(&path).unwrap();
+                std::thread::spawn(move || {
+                    for i in 0..60 {
+                        let m = Message {
+                            message_id: format!("{w}-{i}"),
+                            chat_jid: "1@s.whatsapp.net".into(),
+                            sender_jid: "1@s.whatsapp.net".into(),
+                            sender_name: None,
+                            from_me: false,
+                            kind: "text".into(),
+                            text: Some("oi".into()),
+                            media_path: None,
+                            transcript: None,
+                            timestamp: i,
+                        };
+                        db.insert_message(&m, Source::Live).unwrap();
+                        db.insert_draft("1@s.whatsapp.net", None, "x", "llm", None).unwrap();
+                    }
+                })
+            })
+            .collect();
+        let ok = writers.into_iter().all(|w| w.join().is_ok());
+        let count = Db::open(&path).unwrap().counts().unwrap().0;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ok);
+        assert_eq!(count, 240);
+    }
 
     // The web UI treats a data_version change as "reload": reads must not move it.
     #[test]

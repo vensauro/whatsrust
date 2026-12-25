@@ -122,6 +122,7 @@ pub fn save_section(handle: &ConfigHandle, section: &str, values: &Map<String, V
             ("include_groups", Kind::Bool),
             ("classify_unassigned", Kind::Bool),
         ],
+        "assistant" => &[("enabled", Kind::Bool), ("offer_drafts", Kind::Bool)],
         "jobs" => &[("max_concurrent", Kind::Int), ("ask_timeout_secs", Kind::Int), ("fix_timeout_secs", Kind::Int)],
         other => bail!("section {other:?} cannot be edited here"),
     };

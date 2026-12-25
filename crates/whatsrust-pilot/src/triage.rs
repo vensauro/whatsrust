@@ -108,6 +108,23 @@ impl Triage {
         crate::assist::recap(&mut self.db, &cfg, llm, chat_jid, since_ts)
     }
 
+    /// Answer a plain message the owner wrote in their own chat.
+    pub fn converse(&mut self, message_id: &str, text: &str, quoted: Option<i64>) -> Result<crate::assistant::Answer> {
+        let cfg = self.cfg.current();
+        if let Some(reason) = self.over_budget(&cfg)? {
+            anyhow::bail!("{reason}. Commands and *ok* still work");
+        }
+        let owned;
+        let llm: &dyn Llm = match &self.llm {
+            Some(l) => l.as_ref(),
+            None => {
+                owned = crate::llm::from_config(&cfg)?;
+                &owned
+            }
+        };
+        crate::assistant::answer(&mut self.db, &cfg, llm, message_id, text, quoted)
+    }
+
     /// Triage one chat. `force` (on-demand) bypasses `enabled`, the group/unassigned/level-0
     /// filters and the daily cap, and summarizes even when nothing is new. A chat with AI off
     /// is never triaged, not even with `force`.
@@ -237,6 +254,14 @@ impl Triage {
                     let reply_to = msgs.iter().rev().find(|m| !m.from_me).map(|m| m.message_id.as_str());
                     let id = self.db.insert_draft(&chat.chat_jid, reply_to, text, "llm", None)?;
                     info!(chat = %chat.chat_jid, draft = id, "reply drafted");
+                    // On demand the owner is already looking at the chat.
+                    if let (Some(client), true) = (&self.client, !force && cfg.assistant.enabled) {
+                        if cfg.assistant.offer_drafts {
+                            if let Err(e) = crate::approvals::offer(&mut self.db, &cfg, client, id) {
+                                warn!(draft = id, error = %format!("{e:#}"), "could not show the draft to the owner");
+                            }
+                        }
+                    }
                 }
                 // The owner answered: an older automatic draft is stale.
                 _ if last.from_me => self.db.supersede_drafts(&chat.chat_jid)?,

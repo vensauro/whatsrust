@@ -170,6 +170,12 @@ pub fn action_for_event(data: &str, cfg: &Config) -> Result<Action> {
     Ok(Action::Store(msg, alias))
 }
 
+/// The id of the message an inbound event replies to.
+fn quoted_id(data: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(data).ok()?;
+    str_field(v.get("reply_to")?, "stanza_id").map(String::from)
+}
+
 /// `(lid, phone)` when the raw sender is an `@lid` JID and the resolved sender a phone JID.
 fn lid_alias(raw: &str, resolved: &str) -> Option<(String, String)> {
     let (raw, resolved) = (bare_jid(raw), bare_jid(resolved));
@@ -289,7 +295,16 @@ impl Ingest {
         if ev.event == "transcription" {
             let t: TranscriptionEvent =
                 serde_json::from_str(&ev.data).context("unexpected transcription event shape")?;
-            return self.apply_transcript(&t.message_id, &t.text, &cfg);
+            let changed = self.apply_transcript(&t.message_id, &t.text, &cfg)?;
+            // A voice message to the assistant is answered once its words are known.
+            if let (true, Some(tx)) = (changed, &self.commands) {
+                if let Some((m, _, false)) = self.db.message(&t.message_id)? {
+                    if let Some(cmd) = CommandMsg::to_assistant(&m, &cfg) {
+                        let _ = tx.send(cmd);
+                    }
+                }
+            }
+            return Ok(changed);
         }
         if ev.event != "inbound" {
             return Ok(false);
@@ -310,7 +325,9 @@ impl Ingest {
                 let new = self.store(&m, Source::Live, &cfg)?;
                 // Commands only from live messages: backfill must never re-run them.
                 if let (true, Some(tx)) = (new, &self.commands) {
-                    if let Some(cmd) = CommandMsg::from_message(&m) {
+                    let cmd = CommandMsg::from_message(&m).or_else(|| CommandMsg::to_assistant(&m, &cfg));
+                    if let Some(mut cmd) = cmd {
+                        cmd.reply_to = quoted_id(&ev.data);
                         let _ = tx.send(cmd);
                     }
                 }

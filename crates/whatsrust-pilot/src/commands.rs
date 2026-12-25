@@ -7,7 +7,10 @@
 //!   (`commands` table), so reconnects and history replays never re-run anything.
 //! - Replies always go to the owner's self-chat, never to the contact's chat, and are
 //!   recorded as `bot_messages` so they are neither commands nor conversation.
-//! - Nothing here sends to a contact: `/draft` only stores a draft for Approve & Send.
+//! - Plain messages the owner writes in their own chat go to the assistant
+//!   ([`crate::assistant`]), except "ok"/"no", which answer a draft shown there
+//!   ([`crate::approvals`]).
+//! - Only that "ok" sends to a contact from here: commands and the assistant just write drafts.
 
 use std::sync::mpsc::{self, Sender};
 
@@ -15,8 +18,9 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
+use crate::approvals;
 use crate::assist::{self, display_name, ChatMatch};
-use crate::config::{same_user, ConfigHandle};
+use crate::config::{same_user, Config, ConfigHandle};
 use crate::db::{now_secs, ChatRow, Db, Message, ProjectSource, Source};
 use crate::http::DaemonClient;
 use crate::jobs::Request;
@@ -26,7 +30,11 @@ use crate::triage::Triage;
 const RUNNABLE: &[&str] = &["help", "resume", "digest", "draft", "tag", "ai", "ask", "fix", "jobs", "cancel"];
 const MAX_AGE_SECS: i64 = 600;
 
-/// A stored live message that starts with `/`.
+/// Starts every message the pilot sends to the owner. A message with it is never answered, or the
+/// pilot could end up talking to itself.
+pub const BOT_MARK: &str = "🤖";
+
+/// A stored live message for the pilot: a `/command`, or the owner writing in their own chat.
 #[derive(Debug, Clone)]
 pub struct CommandMsg {
     pub message_id: String,
@@ -35,6 +43,8 @@ pub struct CommandMsg {
     pub from_me: bool,
     pub text: String,
     pub timestamp: i64,
+    /// The message this one replies to, if any.
+    pub reply_to: Option<String>,
 }
 
 impl CommandMsg {
@@ -48,6 +58,32 @@ impl CommandMsg {
             from_me: m.from_me,
             text: text.to_string(),
             timestamp: m.timestamp,
+            reply_to: None,
+        })
+    }
+
+    /// A text or transcribed voice message the owner wrote in their own chat.
+    pub fn to_assistant(m: &Message, cfg: &Config) -> Option<Self> {
+        let text = match m.kind.as_str() {
+            "text" => m.text.as_deref(),
+            "audio" => m.transcript.as_deref(),
+            _ => None,
+        }?
+        .trim();
+        // With several own numbers in `owner_jids`, only the first one's chat with itself counts.
+        let own_chat =
+            same_user(&m.chat_jid, &cfg.self_chat()) || (m.chat_jid.ends_with("@lid") && cfg.is_owner(&m.chat_jid));
+        if !cfg.assistant.enabled || !m.from_me || !own_chat || text.is_empty() || text.starts_with(BOT_MARK) {
+            return None;
+        }
+        Some(Self {
+            message_id: m.message_id.clone(),
+            chat_jid: m.chat_jid.clone(),
+            sender_jid: m.sender_jid.clone(),
+            from_me: true,
+            text: text.to_string(),
+            timestamp: m.timestamp,
+            reply_to: None,
         })
     }
 }
@@ -74,10 +110,10 @@ impl Outbox for DaemonClient {
     }
 }
 
-/// Send a pilot message (command reply, job result) to `jid`, the owner's self-chat, and
-/// record it as a bot message so it is neither a command nor conversation.
-/// Send `text` as the bot. A failed send is written to the audit log (kind `send_failed`)
-/// with `origin` and `extra`, then returned.
+/// Send a pilot message (command reply, job result, draft) to `jid`, the owner's self-chat, and
+/// record it as a bot message so it is neither a command nor conversation. It always starts
+/// with [`BOT_MARK`]. A failed send is written to the audit log (kind `send_failed`) with
+/// `origin` and `extra`, then returned. Returns the message id.
 pub fn send_bot_message(
     db: &mut Db,
     outbox: &dyn Outbox,
@@ -85,7 +121,14 @@ pub fn send_bot_message(
     text: &str,
     origin: &str,
     extra: serde_json::Value,
-) -> Result<()> {
+) -> Result<String> {
+    let marked;
+    let text = if text.starts_with(BOT_MARK) {
+        text
+    } else {
+        marked = format!("{BOT_MARK} {text}");
+        &marked
+    };
     let id = match outbox.send_text(jid, text) {
         Ok(id) => id,
         Err(e) => {
@@ -98,7 +141,7 @@ pub fn send_bot_message(
     db.add_bot_message(&id, jid)?;
     db.insert_message(
         &Message {
-            message_id: id,
+            message_id: id.clone(),
             chat_jid: jid.to_string(),
             sender_jid: jid.to_string(),
             sender_name: None,
@@ -111,7 +154,7 @@ pub fn send_bot_message(
         },
         Source::Pilot,
     )?;
-    Ok(())
+    Ok(id)
 }
 
 pub struct Commands {
@@ -128,7 +171,7 @@ impl Commands {
     /// Run a command message if allowed. Returns the reply sent to the self-chat, if any.
     pub fn handle(&mut self, m: &CommandMsg) -> Result<Option<String>> {
         let Some((cmd, args)) = parse(&m.text) else {
-            return Ok(None);
+            return self.converse(m);
         };
         if now_secs() - m.timestamp > MAX_AGE_SECS {
             return Ok(None);
@@ -163,10 +206,13 @@ impl Commands {
 
         let self_chat = cfg.self_chat();
         let db = self.triage.db_mut();
-        if let Err(e) =
-            send_bot_message(db, self.outbox.as_ref(), &self_chat, &text, "command", json!({ "command": cmd }))
-        {
-            warn!(error = %format!("{e:#}"), "could not send the command reply");
+        // Empty: the command already answered with a message of its own.
+        if !body.is_empty() {
+            if let Err(e) =
+                send_bot_message(db, self.outbox.as_ref(), &self_chat, &text, "command", json!({ "command": cmd }))
+            {
+                warn!(error = %format!("{e:#}"), "could not send the command reply");
+            }
         }
         db.finish_command(&m.message_id, status, Some(&body))?;
         db.audit(
@@ -176,6 +222,65 @@ impl Commands {
         )?;
         info!(command = %cmd, status, "command handled");
         Ok(Some(text))
+    }
+
+    /// A plain message from the owner in their own chat: an answer to a draft, or a conversation
+    /// with the assistant. Returns the reply, if any.
+    fn converse(&mut self, m: &CommandMsg) -> Result<Option<String>> {
+        let cfg = self.cfg.current();
+        if !cfg.assistant.enabled || !m.from_me || !cfg.is_owner(&m.chat_jid) || m.text.starts_with(BOT_MARK) {
+            return Ok(None);
+        }
+        if now_secs() - m.timestamp > MAX_AGE_SECS {
+            return Ok(None);
+        }
+        let me = cfg.self_chat();
+        let db = self.triage.db_mut();
+        if db.is_bot_message(&m.message_id)? || !db.claim_command(&m.message_id, &m.chat_jid, &me, "chat", &m.text)? {
+            return Ok(None);
+        }
+
+        let result = match approvals::parse_verdict(&m.text) {
+            Some(v) => approvals::decide(db, &cfg, self.outbox.as_ref(), m, v),
+            None => Ok(None),
+        };
+        let result = match result {
+            Ok(Some(text)) => Ok((text, Vec::new())),
+            Ok(None) => {
+                let quoted = match m.reply_to.as_deref() {
+                    Some(id) => db.draft_by_offer(id)?.map(|d| d.id),
+                    None => None,
+                };
+                self.triage.converse(&m.message_id, &m.text, quoted).map(|a| (a.reply, a.drafts))
+            }
+            Err(e) => Err(e),
+        };
+        let (status, body, drafts) = match result {
+            Ok((text, drafts)) => ("done", text, drafts),
+            Err(e) => ("error", format!("⚠️ {e:#}"), Vec::new()),
+        };
+
+        let outbox = self.outbox.as_ref();
+        let db = self.triage.db_mut();
+        if body.is_empty() && drafts.is_empty() {
+            // A note to self: leave it to triage, like any other.
+            db.unclaim_command(&m.message_id)?;
+            return Ok(None);
+        }
+        if !body.is_empty() {
+            if let Err(e) = send_bot_message(db, outbox, &me, &body, "assistant", json!({})) {
+                warn!(error = %format!("{e:#}"), "could not send the assistant's reply");
+            }
+        }
+        for id in &drafts {
+            if let Err(e) = approvals::offer(db, &cfg, outbox, *id) {
+                warn!(draft = id, error = %format!("{e:#}"), "could not show the draft to the owner");
+            }
+        }
+        db.finish_command(&m.message_id, status, Some(&body))?;
+        db.audit("assistant", Some(&m.chat_jid), &json!({ "status": status, "drafts": drafts }))?;
+        info!(status, drafts = drafts.len(), "assistant message handled");
+        Ok(Some(body))
     }
 
     fn sender_label(&self, jid: &str) -> String {
@@ -216,6 +321,10 @@ impl Commands {
                 };
                 let instruction = Some(instruction).filter(|i| !i.is_empty());
                 let draft = self.triage.draft(&chat.chat_jid, instruction, "llm:command")?;
+                if cfg.assistant.enabled {
+                    approvals::offer(self.triage.db_mut(), &cfg, self.outbox.as_ref(), draft.id)?;
+                    return Ok(String::new());
+                }
                 Ok(format!(
                     "Draft for *{}* (not sent):\n\n{}\n\nReview and send: http://{}/#/chat/{}",
                     display_name(&chat),
@@ -518,10 +627,13 @@ fn parse_digest_args(args: &str) -> Result<(Option<String>, i64)> {
 }
 
 const HELP: &str = "\
+Just write here, no command needed: \"what did Ana ask this week?\", \"tell Ana I'll send it tomorrow\".
+When a draft comes: *ok* sends it, *no* drops it, or say what to change.
+
 Commands (replies come here, to your own chat):
 /resume <chat> — summary and open items of a chat (name or number). In a chat: /resume
 /digest [project|unassigned] [24h|3d] — what happened, chats that need you first
-/draft <chat>: <instruction> — draft a reply for you to approve in the UI. In a chat: /draft <instruction>
+/draft <chat>: <instruction> — draft a reply for you to approve. In a chat: /draft <instruction>
 /tag <chat> <project|none> — set a chat's project. In a chat: /tag <project>
 /ai off <chat> — keep AI out of a chat; /ai on <chat> undoes it, /ai lists them
 /ask <project> <question> — a coding agent reads the project (read-only) and answers here. In a chat: /ask <question>, the answer is also saved as a draft
@@ -529,7 +641,7 @@ Commands (replies come here, to your own chat):
 /fix <project> <what to change> — a coding agent changes the project on a new branch and opens a pull request for you to review. In a chat: /fix <what to change>
 /jobs — recent agent jobs; /cancel <job> — stop one
 /help — this list
-Nothing is ever sent to your contacts without your Approve & Send.";
+Nothing is ever sent to your contacts without your ok.";
 
 /// Run commands in the background. Returns the channel ingest uses to pass command messages.
 pub fn spawn_worker(cfg: ConfigHandle, db: Db, client: DaemonClient) -> Sender<CommandMsg> {
@@ -584,6 +696,15 @@ workdir = "."
         }
     }
 
+    /// An assistant that always answers and drafts the same thing.
+    struct Writes;
+    impl Llm for Writes {
+        fn complete_json(&self, _s: &str, _u: &str) -> Result<LlmReply> {
+            let value = json!({ "reply": "Aqui está.", "drafts": [{ "chat": "Ana", "text": "Mando amanhã!" }] });
+            Ok(LlmReply { value, prompt_tokens: 1, completion_tokens: 1, model: "m".into() })
+        }
+    }
+
     struct Down;
     impl Outbox for Down {
         fn send_text(&self, _jid: &str, _text: &str) -> Result<String> {
@@ -602,7 +723,7 @@ workdir = "."
         assert_eq!(rows[0].chat_jid.as_deref(), Some("1@s.whatsapp.net"));
         assert_eq!(
             (d["origin"].as_str(), d["job"].as_i64(), d["preview"].as_str()),
-            (Some("job"), Some(4), Some("hello there"))
+            (Some("job"), Some(4), Some("🤖 hello there"))
         );
         assert!(d["error"].as_str().unwrap().contains("400"));
         assert_eq!(db.count_audit_since("send_failed", now_secs() - 60).unwrap(), 1);
@@ -659,7 +780,70 @@ workdir = "."
             from_me,
             text: text.into(),
             timestamp: now_secs(),
+            reply_to: None,
         }
+    }
+
+    #[test]
+    fn talking_and_approving_in_the_self_chat() {
+        let (mut c, sent) = setup();
+        let (me, ana) = ("9@s.whatsapp.net", "5511@s.whatsapp.net");
+        c.triage = c.triage.with_llm(Box::new(Writes));
+        let to = |jid: &str| sent.lock().unwrap().iter().filter(|(j, _)| j == jid).count();
+
+        c.handle(&cmd("Q1", me, me, true, "diz pra Ana que mando amanhã")).unwrap();
+        let log = sent.lock().unwrap().clone();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].1, "🤖 Aqui está.");
+        assert!(log[1].1.starts_with("🤖 Draft #1 for *Ana*") && log[1].1.contains("Mando amanhã!"), "{}", log[1].1);
+        assert_eq!(to(ana), 0);
+        assert!(c.handle(&cmd("Q1", me, me, true, "diz pra Ana que mando amanhã")).unwrap().is_none(), "runs once");
+
+        let r = c.handle(&cmd("Q2", me, me, true, "Ok")).unwrap().unwrap();
+        assert!(r.contains("Sent to *Ana*"), "{r}");
+        assert_eq!(sent.lock().unwrap().iter().filter(|(j, t)| j == ana && t == "Mando amanhã!").count(), 1);
+
+        // Only the owner, only in their own chat, never the pilot's own messages.
+        let before = sent.lock().unwrap().len();
+        for m in [
+            cmd("N1", ana, me, true, "tell Bia hi"),
+            cmd("N2", ana, ana, false, "ok"),
+            cmd("N3", me, ana, false, "ok"),
+            cmd("N4", me, me, true, "🤖 Draft #9"),
+        ] {
+            assert!(c.handle(&m).unwrap().is_none());
+        }
+        let mut old = cmd("N5", me, me, true, "tell Ana hi");
+        old.timestamp -= 3600;
+        assert!(c.handle(&old).unwrap().is_none());
+        assert_eq!(sent.lock().unwrap().len(), before);
+    }
+
+    #[test]
+    fn what_goes_to_the_assistant() {
+        let cfg = Config::parse(CFG).unwrap();
+        let me = "9@s.whatsapp.net";
+        let msg = |chat: &str, from_me: bool, kind: &str, text: &str, transcript: Option<&str>| Message {
+            message_id: "M".into(),
+            chat_jid: chat.into(),
+            sender_jid: me.into(),
+            sender_name: None,
+            from_me,
+            kind: kind.into(),
+            text: Some(text.into()),
+            media_path: None,
+            transcript: transcript.map(String::from),
+            timestamp: now_secs(),
+        };
+        let goes = |m: Message| CommandMsg::to_assistant(&m, &cfg).map(|c| c.text);
+        assert_eq!(goes(msg(me, true, "text", " oi ", None)).as_deref(), Some("oi"));
+        assert_eq!(goes(msg(me, true, "audio", "[voice 3s]", Some("oi"))).as_deref(), Some("oi"));
+        assert_eq!(goes(msg(me, true, "audio", "[voice 3s]", None)), None, "waits for the transcript");
+        assert_eq!(goes(msg(me, true, "image", "[image] x", None)), None);
+        assert_eq!(goes(msg("5511@s.whatsapp.net", true, "text", "oi", None)), None);
+        assert_eq!(goes(msg(me, true, "text", "🤖 hello", None)), None);
+        let off = Config::parse(&format!("{CFG}\n[assistant]\nenabled = false\n")).unwrap();
+        assert!(CommandMsg::to_assistant(&msg(me, true, "text", "oi", None), &off).is_none());
     }
 
     #[test]
@@ -743,9 +927,9 @@ workdir = "."
     fn draft_and_tag_from_a_contact_chat() {
         let (mut c, sent) = setup();
         let ana = "5511@s.whatsapp.net";
-        let r = c.handle(&cmd("D1", ana, "9@s.whatsapp.net", true, "/draft diga que amanhã")).unwrap().unwrap();
-        assert!(r.contains("Draft for *Ana* (not sent):\n\nJá vejo!"), "{r}");
-        assert!(r.contains("#/chat/5511%40s.whatsapp.net"));
+        c.handle(&cmd("D1", ana, "9@s.whatsapp.net", true, "/draft diga que amanhã")).unwrap().unwrap();
+        let r = sent.lock().unwrap().last().unwrap().1.clone();
+        assert!(r.contains("Draft #1 for *Ana*") && r.contains("Já vejo!"), "{r}");
         let d = c.triage.db().pending_draft(ana).unwrap().unwrap();
         assert_eq!(d.instruction.as_deref(), Some("diga que amanhã"));
         assert!(sent.lock().unwrap().iter().all(|(jid, _)| jid == "9@s.whatsapp.net"), "nothing goes to Ana");
