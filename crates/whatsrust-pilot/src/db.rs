@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS messages (
@@ -138,6 +138,18 @@ const SCHEMA_V6: &str = "
 ALTER TABLE jobs ADD COLUMN branch TEXT;
 ALTER TABLE jobs ADD COLUMN pr_url TEXT;
 ALTER TABLE jobs ADD COLUMN test_status TEXT;   -- passed | failed | none
+";
+
+const SCHEMA_V11: &str = "
+CREATE TABLE reminders (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    text        TEXT NOT NULL,
+    at          TEXT NOT NULL,                    -- local time, YYYY-MM-DD HH:MM
+    repeat      TEXT,                             -- daily | weekdays | weekly
+    status      TEXT NOT NULL DEFAULT 'waiting',  -- waiting | sent | cancelled
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
 ";
 
 const SCHEMA_V10: &str = "
@@ -345,6 +357,9 @@ impl Db {
         }
         if version < 10 {
             conn.execute_batch(&format!("BEGIN; {SCHEMA_V10} PRAGMA user_version = 10; COMMIT;"))?;
+        }
+        if version < 11 {
+            conn.execute_batch(&format!("BEGIN; {SCHEMA_V11} PRAGMA user_version = 11; COMMIT;"))?;
         }
         // Only when something changed: writing user_version is a commit that bumps every other
         // connection's `data_version`, which the web UI reads as "the database changed".
@@ -1170,6 +1185,72 @@ impl Db {
         Ok(())
     }
 
+    // ---- reminders ----------------------------------------------------------------------
+
+    pub fn insert_reminder(&mut self, text: &str, at: &str, repeat: Option<&str>) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO reminders (text, at, repeat, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![text, at, repeat, now_secs()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn reminder(&self, id: i64) -> Result<Option<ReminderRow>> {
+        Ok(self
+            .conn
+            .query_row("SELECT id, text, at, repeat, status FROM reminders WHERE id = ?1", params![id], reminder_row)
+            .optional()?)
+    }
+
+    pub fn update_reminder(&mut self, id: i64, text: &str, at: &str, repeat: Option<&str>, status: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE reminders SET text = ?2, at = ?3, repeat = ?4, status = ?5, updated_at = ?6 WHERE id = ?1",
+            params![id, text, at, repeat, status, now_secs()],
+        )?;
+        Ok(())
+    }
+
+    /// Reminders still to come (or overdue), next one first.
+    pub fn reminders(&self) -> Result<Vec<ReminderRow>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, text, at, repeat, status FROM reminders WHERE status = 'waiting' ORDER BY at, id")?;
+        let rows = stmt.query_map([], reminder_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// `at` (`YYYY-MM-DD HH:MM`) moved by an SQLite modifier such as `+1 day`. `None` when `at` is
+    /// not a time.
+    pub fn shift_local(&self, at: &str, modifier: &str) -> Result<Option<String>> {
+        // SQLite would also read "now" and plain numbers.
+        if at.len() != 16 {
+            return Ok(None);
+        }
+        Ok(self.conn.query_row("SELECT strftime('%Y-%m-%d %H:%M', ?1, ?2)", params![at, modifier], |r| r.get(0))?)
+    }
+
+    pub fn is_weekend(&self, at: &str) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT strftime('%w', ?1) IN ('0', '6')", params![at], |r| r.get(0))?)
+    }
+
+    /// Seconds since 1970 of a local time, without leaving local time.
+    #[cfg(test)]
+    pub fn local_text_secs(&self, at: &str) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT CAST(strftime('%s', ?1) AS INTEGER)", params![at], |r| r.get(0))?)
+    }
+
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_meta(&mut self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     // ---- requests -----------------------------------------------------------------------
 
     pub fn insert_request(&mut self, chat_jid: &str, text: &str, due: Option<&str>, source: &str) -> Result<i64> {
@@ -1583,6 +1664,21 @@ pub struct DraftRow {
 pub struct DraftExtra {
     pub file: Option<crate::requests::FileRef>,
     pub request_id: Option<i64>,
+}
+
+/// A message to the owner at a set time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReminderRow {
+    pub id: i64,
+    pub text: String,
+    /// Local time, `YYYY-MM-DD HH:MM`.
+    pub at: String,
+    pub repeat: Option<String>,
+    pub status: String,
+}
+
+fn reminder_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReminderRow> {
+    Ok(ReminderRow { id: r.get(0)?, text: r.get(1)?, at: r.get(2)?, repeat: r.get(3)?, status: r.get(4)? })
 }
 
 /// Something a person asked the owner to make, do or send.

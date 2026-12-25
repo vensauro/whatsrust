@@ -18,6 +18,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
+use crate::agenda;
 use crate::approvals;
 use crate::assist::{self, display_name, ChatMatch};
 use crate::config::{same_user, Config, ConfigHandle};
@@ -28,8 +29,23 @@ use crate::requests;
 use crate::triage::Triage;
 
 /// Commands the router runs. `/ai` is not in `config::COMMANDS`: only the owner may use it.
-const RUNNABLE: &[&str] =
-    &["help", "resume", "digest", "draft", "requests", "pedidos", "tag", "ai", "ask", "fix", "jobs", "cancel"];
+const RUNNABLE: &[&str] = &[
+    "help",
+    "resume",
+    "digest",
+    "draft",
+    "requests",
+    "pedidos",
+    "reminders",
+    "lembretes",
+    "morning",
+    "tag",
+    "ai",
+    "ask",
+    "fix",
+    "jobs",
+    "cancel",
+];
 const MAX_AGE_SECS: i64 = 600;
 
 /// Starts every message the pilot sends to the owner. A message with it is never answered, or the
@@ -107,6 +123,10 @@ pub trait Outbox: Send {
     fn send_file(&self, _jid: &str, _path: &std::path::Path, _caption: &str) -> Result<String> {
         bail!("files cannot be sent here")
     }
+    /// Whether WhatsApp is connected, so a message would go out now and not from a queue later.
+    fn ready(&self) -> bool {
+        true
+    }
 }
 
 impl Outbox for DaemonClient {
@@ -115,6 +135,9 @@ impl Outbox for DaemonClient {
     }
     fn send_file(&self, jid: &str, path: &std::path::Path, caption: &str) -> Result<String> {
         DaemonClient::send_file(self, jid, path, caption)
+    }
+    fn ready(&self) -> bool {
+        self.get_json("/api/status").is_ok_and(|v| v["connected"] == true)
     }
 }
 
@@ -392,6 +415,22 @@ impl Commands {
             }
             "ask" => self.ask(args, m),
             "fix" => self.fix(args, m),
+            "morning" => {
+                let text = agenda::morning(self.triage.db(), &cfg)?;
+                Ok(text.unwrap_or_else(|| "Nothing is waiting for you.".into()))
+            }
+            "reminders" | "lembretes" => {
+                let words: Vec<&str> = args.split_whitespace().collect();
+                match words.as_slice() {
+                    [] => agenda::whatsapp_list(self.triage.db()),
+                    ["cancel", id] => {
+                        let id = id.trim_start_matches('#').parse().context("which number?")?;
+                        let r = agenda::cancel(self.triage.db_mut(), id)?;
+                        Ok(format!("Cancelled: {}", agenda::line(&r)))
+                    }
+                    _ => bail!("usage: /reminders, or /reminders cancel <number>"),
+                }
+            }
             "requests" | "pedidos" => {
                 let words: Vec<&str> = args.split_whitespace().collect();
                 let (status, id) = match words.as_slice() {
@@ -656,7 +695,7 @@ fn parse_digest_args(args: &str) -> Result<(Option<String>, i64)> {
 }
 
 const HELP: &str = "\
-Just write here, no command needed: \"what did Ana ask this week?\", \"tell Ana I'll send it tomorrow\".
+Just write here, no command needed: \"what did Ana ask this week?\", \"tell Ana I'll send it tomorrow\", \"remind me at 5pm to call Bia\".
 When a draft comes: *ok* sends it, *no* drops it, or say what to change.
 
 Commands (replies come here, to your own chat):
@@ -664,6 +703,8 @@ Commands (replies come here, to your own chat):
 /digest [project|unassigned] [24h|3d] — what happened, chats that need you first
 /draft <chat>: <instruction> — draft a reply for you to approve. In a chat: /draft <instruction>
 /requests — what people asked you for; /requests doing|done|drop <number> changes one, /requests all adds the closed ones
+/reminders — what you asked to be reminded of; /reminders cancel <number> drops one
+/morning — the morning summary, now
 /tag <chat> <project|none> — set a chat's project. In a chat: /tag <project>
 /ai off <chat> — keep AI out of a chat; /ai on <chat> undoes it, /ai lists them
 /ask <project> <question> — a coding agent reads the project (read-only) and answers here. In a chat: /ask <question>, the answer is also saved as a draft

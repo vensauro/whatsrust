@@ -13,6 +13,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use tracing::{info, warn};
 
+use crate::agenda;
 use crate::assist::{digest_items, display_name, resolve_chat, sanitize, transcript, ChatMatch};
 use crate::config::Config;
 use crate::db::{now_secs, ChatRow, Db, DraftExtra};
@@ -39,7 +40,8 @@ Reply with one JSON object and nothing else. Either look things up:
 {\"calls\": [{\"tool\": \"...\", ...}]}
 or finish:
 {\"reply\": \"what you tell the owner\", \"drafts\": [{\"chat\": \"<jid>\", \"text\": \"...\", \"file\": \"<name, \
-optional>\", \"request\": <id, optional>}], \"requests\": [<changes to the list, optional>]}
+optional>\", \"request\": <id, optional>}], \"requests\": [<changes to the list, optional>], \
+\"reminders\": [<reminders for the owner, optional>]}
 
 Tools:
 - {\"tool\": \"list_chats\", \"query\": \"part of a name, or empty\"}: chats by recent activity, with their jid.
@@ -66,6 +68,11 @@ you change a waiting draft, repeat its file and request.
 one (only the fields that change; an empty due clears it), {\"chat\": \"<jid>\", \"text\": \"...\", \"due\": \"...\"} adds one. \
 Only when the owner says so. The owner is shown each change, so do not repeat it in the reply. Do not mark as \
 delivered what a draft is about to deliver: that happens by itself.
+- reminders: {\"text\": \"...\", \"at\": \"YYYY-MM-DD HH:MM\", \"repeat\": \"daily|weekdays|weekly\"} sets one (repeat only \
+when asked), {\"id\": 2, \"at\": \"...\"} changes one (only the fields that change; an empty repeat stops repeating), \
+{\"id\": 2, \"cancel\": true} drops one. Only when the owner asks to be reminded. The text is what the owner will read \
+at that time, in their language. Without an hour use 09:00, or ask when the day is unclear. The owner is shown each \
+reminder, so do not repeat it in the reply. A reminder only tells the owner; it never writes to anyone else.
 - You cannot send anything. Never say something was sent. If the owner seems to approve a waiting draft in other \
 words, tell them to answer \"ok\" and its number.
 - If a name fits several chats, ask which one.
@@ -154,7 +161,11 @@ pub fn answer(
 /// Time, projects, waiting drafts and the recent conversation.
 fn context(db: &Db, cfg: &Config, message_id: &str, offset: i64) -> Result<String> {
     let now = now_secs();
-    let mut out = format!("Now: {} (the owner's local time, as all times here)\n", format_ts(now + offset));
+    let mut out = format!(
+        "Now: {}, {} (the owner's local time, as all times here)\n",
+        agenda::weekday(now + offset),
+        format_ts(now + offset)
+    );
     if !cfg.projects.is_empty() {
         out.push_str("\nProjects:\n");
         for p in &cfg.projects {
@@ -162,6 +173,11 @@ fn context(db: &Db, cfg: &Config, message_id: &str, offset: i64) -> Result<Strin
             let agent = if p.agent.is_some() { "" } else { " | no agent" };
             out.push_str(&format!("- {} | {}{about}{agent}\n", p.id, p.name));
         }
+    }
+    let reminders: Vec<String> =
+        db.reminders()?.iter().take(40).map(|r| format!("{}\n", sanitize(&agenda::line(r)))).collect();
+    if !reminders.is_empty() {
+        out.push_str(&format!("\nReminders set:\n<<<DATA\n{}DATA>>>\n", reminders.concat()));
     }
     let waiting = db.offered_drafts()?;
     if !waiting.is_empty() {
@@ -400,13 +416,15 @@ fn drafts_of(db: &Db, cfg: &Config, value: &Value) -> Result<Vec<NewDraft>> {
     Ok(out)
 }
 
-/// A change to the list of requests: an existing one by id, or a new one for a chat.
+/// A change to the requests or the reminders: an existing one by id, or a new one.
 enum Change {
     Update { id: i64, status: Option<String>, text: Option<String>, due: Option<String> },
     Add { jid: String, text: String, due: Option<String> },
+    Remind { id: Option<i64>, text: Option<String>, at: Option<String>, repeat: Option<String> },
+    Forget { id: i64 },
 }
 
-/// The final answer's changes to the list of requests, all checked before any is stored.
+/// The final answer's changes to requests and reminders, all checked before any is stored.
 fn changes_of(db: &Db, cfg: &Config, value: &Value) -> Result<Vec<Change>> {
     let mut out = Vec::new();
     for c in value.get("requests").and_then(Value::as_array).into_iter().flatten() {
@@ -428,6 +446,23 @@ fn changes_of(db: &Db, cfg: &Config, value: &Value) -> Result<Vec<Change>> {
             out.push(Change::Add { jid: chat.chat_jid, text: text.context("a request needs text")?, due });
         }
     }
+    let now = format_ts(agenda::local_now(db)?);
+    for c in value.get("reminders").and_then(Value::as_array).into_iter().flatten() {
+        let field = |k: &str| c.get(k).and_then(Value::as_str).map(str::to_string);
+        let (text, at, repeat) = (field("text"), field("at"), field("repeat"));
+        let id = c.get("id").and_then(Value::as_i64);
+        if let Some(id) = id {
+            agenda::waiting(db, id)?;
+            if c.get("cancel").and_then(Value::as_bool) == Some(true) {
+                out.push(Change::Forget { id });
+                continue;
+            }
+        } else if text.is_none() || at.is_none() {
+            bail!("a reminder needs text and at");
+        }
+        agenda::check(db, text.as_deref(), at.as_deref(), repeat.as_deref(), &now)?;
+        out.push(Change::Remind { id, text, at, repeat });
+    }
     if out.len() > MAX_CHANGES {
         bail!("at most {MAX_CHANGES} changes per message");
     }
@@ -444,6 +479,19 @@ fn apply_changes(db: &mut Db, changes: &[Change]) -> Result<String> {
                 requests::update(db, *id, status.as_deref(), text.as_deref(), due.as_deref(), "assistant")?
             }
             Change::Add { jid, text, due } => requests::add(db, jid, text, due.as_deref(), "assistant")?,
+            Change::Remind { id, text, at, repeat } => {
+                let (text, at, repeat) = (text.as_deref(), at.as_deref(), repeat.as_deref());
+                let r = match id {
+                    Some(id) => agenda::update(db, *id, text, at, repeat)?,
+                    None => agenda::add(db, text.unwrap_or(""), at.unwrap_or(""), repeat)?,
+                };
+                lines.push(format!("⏰ {}", agenda::line(&r)));
+                continue;
+            }
+            Change::Forget { id } => {
+                lines.push(format!("Reminder cancelled: {}", agenda::line(&agenda::cancel(db, *id)?)));
+                continue;
+            }
         };
         let name = db.chat(&r.chat_jid)?.map_or_else(|| r.chat_jid.clone(), |c| display_name(&c));
         lines.push(format!("📋 *{name}*: {}", requests::line(&r, &today)));
@@ -569,6 +617,27 @@ mod tests {
 
     fn ask(db: &mut Db, cfg: &Config, llm: &Script, text: &str) -> Result<Answer> {
         answer(db, cfg, llm, "Q", text, None)
+    }
+
+    #[test]
+    fn reminders() {
+        let (mut db, cfg) = setup();
+        let llm = Script::new(vec![
+            // A time in the past: refused, and the model corrects it.
+            json!({"reply": "", "reminders": [{"text": "ligar pra Lise", "at": "2020-01-01 10:00"}]}),
+            json!({"reply": "", "reminders": [{"text": "ligar pra Lise", "at": "2090-01-06 10:00", "repeat": "weekly"}]}),
+            json!({"reply": "", "reminders": [{"id": 1, "at": "2090-01-06 11:00", "repeat": ""}]}),
+            json!({"reply": "Ok.", "reminders": [{"id": 1, "cancel": true}]}),
+        ]);
+        let a = ask(&mut db, &cfg, &llm, "me lembra de ligar pra Lise toda sexta às 10").unwrap();
+        assert!(llm.last().contains("is in the past"), "{}", llm.last());
+        assert_eq!(a.reply, "⏰ #1 2090-01-06 10:00 (every week): ligar pra Lise");
+        let a = ask(&mut db, &cfg, &llm, "só essa sexta, às 11").unwrap();
+        assert!(llm.last().contains("Reminders set:\n<<<DATA\n#1 2090-01-06 10:00"), "{}", llm.last());
+        assert_eq!(a.reply, "⏰ #1 2090-01-06 11:00: ligar pra Lise");
+        let a = ask(&mut db, &cfg, &llm, "esquece").unwrap();
+        assert_eq!(a.reply, "Ok.\n\nReminder cancelled: #1 2090-01-06 11:00: ligar pra Lise");
+        assert!(db.reminders().unwrap().is_empty());
     }
 
     #[test]

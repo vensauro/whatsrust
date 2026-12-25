@@ -434,6 +434,13 @@ impl Web {
                     Err(e) => Response::error(400, format!("{e:#}")),
                 }
             }
+            ("POST", "/api/reminder/cancel") => {
+                let id = json_body(req)?.get("id").and_then(Value::as_i64).context("missing reminder id")?;
+                match crate::agenda::cancel(&mut self.db(&cfg)?, id) {
+                    Ok(_) => Response::ok(json!({ "ok": true })),
+                    Err(e) => Response::error(400, format!("{e:#}")),
+                }
+            }
             ("POST", "/api/draft/discard") => {
                 let body = json_body(req)?;
                 let id = body.get("id").and_then(Value::as_i64).context("missing draft id")?;
@@ -741,9 +748,11 @@ pub fn chat_json(db: &mut Db, cfg: &Config, jid: &str, before: Option<i64>, limi
     })))
 }
 
-/// Open requests and those closed in the last 30 days.
+/// Open requests, those closed in the last 30 days, and the reminders set.
 pub fn requests_json(db: &Db) -> Result<Value> {
-    Ok(json!({ "requests": request_rows(db, None, now_secs() - 30 * 86_400)? }))
+    let reminders: Vec<Value> =
+        db.reminders()?.iter().map(|r| json!({ "id": r.id, "line": crate::agenda::line(r) })).collect();
+    Ok(json!({ "requests": request_rows(db, None, now_secs() - 30 * 86_400)?, "reminders": reminders }))
 }
 
 fn request_rows(db: &Db, jid: Option<&str>, closed_since: i64) -> Result<Vec<Value>> {
@@ -883,6 +892,11 @@ pub fn settings_json(cfg: &Config, handle: &ConfigHandle) -> Value {
             "fix_timeout_secs": cfg.jobs.fix_timeout_secs,
         },
         "assistant": { "enabled": cfg.assistant.enabled, "offer_drafts": cfg.assistant.offer_drafts },
+        "morning": {
+            "enabled": cfg.morning.enabled,
+            "time": cfg.morning.time,
+            "weekends": cfg.morning.weekends,
+        },
         "requests": { "enabled": cfg.requests.enabled, "files_dir": cfg.requests.files_dir.display().to_string() },
         "editable": handle.path().is_some(),
         "commands": crate::config::COMMANDS,

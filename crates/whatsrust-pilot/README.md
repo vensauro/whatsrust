@@ -128,6 +128,16 @@ the request it delivers; your *ok* sends it and marks the request as delivered. 
 folder can go out (up to 50 MB, folders inside it included), and if the file changed after the
 draft was shown, nothing is sent. JPG, PNG and MP4 go as pictures and videos, the rest as documents.
 
+**Reminders.** "remind me tomorrow at 10 to call Ana", "every Friday at 5pm: send the report". They come
+to your own chat; ask to change or cancel one, or use `/reminders`. They never write to anyone else.
+If the computer was off at that time, the reminder comes late and says so.
+
+**Morning summary.** At `morning.time` (08:00) your own chat gets today's reminders, requests that are
+late or due within two days, who waits for your answer and drafts waiting for your *ok*. It is built
+from what is already summarized, without an LLM call. Nothing waiting means no message. A computer
+turned on later gets it about five minutes after the pilot starts, up to four hours late.
+`/morning` shows it at any time.
+
 If WhatsApp does not confirm a message, the pilot says so and never sends that draft again by
 itself: check the chat first.
 
@@ -144,6 +154,8 @@ Send them from your own WhatsApp, in any chat. Replies come to your own chat.
 | `/ai off <chat>`, `/ai on <chat>`, `/ai` | keep AI out of a chat, let it back in, list them (owner only). Off means no summaries, digest, drafts or agents, even on demand; messages are still stored. Same switch in the chat's page: "Turn AI off" |
 | `/draft <chat>: <instruction>` | draft a reply to approve; in a chat: `/draft <instruction>` |
 | `/requests`, `/requests all`, `/requests <doing\|done\|drop\|open> <number>` | what people asked you for; with the closed ones; change one (owner only, also `/pedidos`) |
+| `/reminders`, `/reminders cancel <number>` | reminders you set; drop one (owner only, also `/lembretes`) |
+| `/morning` | the morning summary, now (owner only) |
 | `/tag <chat> <project\|none>` | set a chat's project; in a chat: `/tag <project>` |
 | `/ask <project> <question>` | read-only agent answer; in a chat the answer is also saved as a draft |
 | `/ask #<job> <question>` | follow up on an answer |
@@ -256,7 +268,7 @@ a variable holding a token and open the UI once with `/?token=<token>`; it then 
 cookie. The UI rejects requests with a foreign
 `Host` header (DNS rebinding) and POSTs without its own header (CSRF).
 
-**Settings** edits projects, senders, agents and the `[llm]`, `[triage]`, `[assistant]`, `[requests]` and `[jobs]`
+**Settings** edits projects, senders, agents and the `[llm]`, `[triage]`, `[assistant]`, `[morning]`, `[requests]` and `[jobs]`
 sections, saving to `pilot.toml` with comments kept. A change is validated before it is
 written. `[pilot]` and agent `command` lines can only be changed in the file.
 

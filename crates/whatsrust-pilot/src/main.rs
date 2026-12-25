@@ -4,6 +4,7 @@
 //! history into `pilot.db` and triages chats (project, summary, intent) with an
 //! OpenAI-compatible LLM. Serves the web UI on `pilot.bind`. Runs `/ask` agent jobs.
 
+mod agenda;
 mod agents;
 mod approvals;
 mod assist;
@@ -326,6 +327,11 @@ fn real_main() -> Result<()> {
                 open_db()?,
                 DaemonClient::new(&cfg.pilot.whatsrust_url, cfg.whatsrust_token())?,
             );
+            agenda::spawn_clock(
+                handle.clone(),
+                open_db()?,
+                DaemonClient::new(&cfg.pilot.whatsrust_url, cfg.whatsrust_token())?,
+            )?;
             let mut ingest = Ingest::new(handle.clone(), open_db()?)?.with_notify(tx).with_commands(commands);
             ingest.run()
         }

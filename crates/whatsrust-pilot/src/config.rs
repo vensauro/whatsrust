@@ -45,6 +45,8 @@ pub struct Config {
     pub assistant: AssistantSection,
     #[serde(default)]
     pub requests: RequestsSection,
+    #[serde(default)]
+    pub morning: MorningSection,
     /// Folder of the config file; `.env` is looked up here (then in the working directory).
     #[serde(skip)]
     pub base_dir: PathBuf,
@@ -345,6 +347,42 @@ impl Default for JobsSection {
     }
 }
 
+/// The morning summary in the owner's own chat.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MorningSection {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Local time of this computer, `HH:MM`.
+    #[serde(default = "default_morning_time")]
+    pub time: String,
+    /// Also on Saturday and Sunday.
+    #[serde(default = "default_true")]
+    pub weekends: bool,
+}
+
+impl Default for MorningSection {
+    fn default() -> Self {
+        Self { enabled: true, time: default_morning_time(), weekends: true }
+    }
+}
+
+impl MorningSection {
+    /// `time` as minutes after midnight; `None` when it is not `HH:MM`.
+    pub fn minutes(&self) -> Option<i64> {
+        let (h, m) = self.time.split_once(':')?;
+        let part = |s: &str, max: i64| {
+            let ok = s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit());
+            s.parse::<i64>().ok().filter(|n| ok && *n < max)
+        };
+        Some(part(h, 24)? * 60 + part(m, 60)?)
+    }
+}
+
+fn default_morning_time() -> String {
+    "08:00".into()
+}
+
 /// Client requests and the files that can go with a draft.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -505,6 +543,9 @@ impl Config {
     fn validate(&self) -> Result<()> {
         let mut errors = Vec::new();
 
+        if self.morning.minutes().is_none() {
+            errors.push(format!("morning.time must be a time like 08:00 (got {:?})", self.morning.time));
+        }
         if !(1..=8).contains(&self.jobs.max_concurrent) {
             errors.push(format!("jobs.max_concurrent must be 1-8 (got {})", self.jobs.max_concurrent));
         }

@@ -428,7 +428,8 @@ pub fn build_user_prompt(
     draft_brief: Option<&str>,
 ) -> String {
     let mut out = String::new();
-    out.push_str(&format!("Now: {} UTC\n", format_ts(now_secs())));
+    let now = now_secs();
+    out.push_str(&format!("Now: {}, {} UTC\n", crate::agenda::weekday(now), format_ts(now)));
     let self_chat = cfg.is_owner(&chat.chat_jid);
     let kind = if chat.is_group {
         "group"

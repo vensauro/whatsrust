@@ -368,6 +368,12 @@ async function renderRequests() {
         section("In progress", by("doing")),
         section("To do", by("open")),
         section("Closed in the last 30 days", d.requests.filter((r) => !r.open)),
+        h("h3", {}, "Reminders"),
+        d.reminders.length
+          ? h("ul", { class: "requests" }, d.reminders.map((r) =>
+              h("li", { class: "request" }, "⏰ ", r.line, " ",
+                h("button", { class: "link small", onclick: () => requestCall("/api/reminder/cancel", { id: r.id }) }, "Cancel"))))
+          : h("p", { class: "muted small" }, "None. Write in your own chat: “remind me tomorrow at 10 to call Ana”."),
       ),
     );
   } catch (e) {
@@ -1169,6 +1175,12 @@ async function renderSettings() {
         card(s.assistant.enabled ? "On" : "Off", "talk to the pilot in your own chat", sectionForm("assistant", [
           checkbox("enabled", s.assistant.enabled, "Answer what I write in my own chat, and send a draft when I reply ok"),
           checkbox("offer_drafts", s.assistant.offer_drafts, "Also show there the drafts the pilot writes by itself"),
+        ])),
+        h("h3", {}, "Morning summary"),
+        card(s.morning.enabled ? `On, at ${s.morning.time}` : "Off", s.morning.weekends ? "every day" : "Monday to Friday", sectionForm("morning", [
+          checkbox("enabled", s.morning.enabled, "Send me what needs me today, in my own chat"),
+          field("Time", textInput("time", s.morning.time, { placeholder: "08:00" }), "this computer's time, HH:MM"),
+          checkbox("weekends", s.morning.weekends, "Also on Saturday and Sunday"),
         ])),
         h("h3", {}, "Requests"),
         card(s.requests.enabled ? "On" : "Off", `files from ${s.requests.files_dir}`, sectionForm("requests", [

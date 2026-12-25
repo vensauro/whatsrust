@@ -28,6 +28,11 @@ classify_unassigned = true # triage chats with no project (needed to classify th
 enabled = true             # answers plain messages there; "ok" sends a draft shown there, "no" drops it
 offer_drafts = true        # also show there the drafts it writes by itself (automation 2 and 3)
 
+[morning]                  # a summary in your own chat: reminders, requests due, who waits for you
+enabled = true
+time = "08:00"             # this computer's time
+weekends = true
+
 [requests]                 # what people ask you for (/requests, or the Requests page)
 enabled = true             # find requests in the conversations and notice when they were delivered
 files_dir = "entregas"     # the only folder drafts can take files from (relative to this file)
