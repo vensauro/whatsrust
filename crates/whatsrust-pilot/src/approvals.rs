@@ -7,13 +7,15 @@
 
 use anyhow::{bail, Context, Result};
 use serde_json::json;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::assist::display_name;
 use crate::commands::{send_bot_message, CommandMsg, Outbox};
 use crate::config::Config;
 use crate::db::{now_secs, Db, DraftRow, Message, Source};
+use crate::http::{file_kind, maybe_sent};
 use crate::jobs::clip;
+use crate::requests;
 
 const APPROVE: &[&str] = &[
     "ok",
@@ -86,9 +88,18 @@ pub fn offer(db: &mut Db, cfg: &Config, outbox: &dyn Outbox, draft_id: i64) -> R
         .filter(|m| !m.from_me)
         .map(|m| format!("_They wrote:_ {}\n\n", clip(&one_line(&m.prompt_text()), 200)))
         .unwrap_or_default();
+    let file = requests::draft_file(cfg, &d)?
+        .map(|f| format!("📎 {} ({})\n\n", f.name, requests::human_size(f.size)))
+        .unwrap_or_default();
+    let body = if d.text.is_empty() { "_(only the file, no text)_" } else { d.text.as_str() };
+    let delivers = match d.request_id {
+        Some(id) => db.request(id)?.map(|r| format!("_Delivers request #{}: {}_\n\n", r.id, r.text)),
+        None => None,
+    }
+    .unwrap_or_default();
     let text = format!(
-        "🤖 Draft #{} for *{name}*\n\n{last}{}\n\nSend it? *ok* or *no*, or tell me what to change.",
-        d.id, d.text
+        "🤖 Draft #{} for *{name}*\n\n{last}{file}{body}\n\n{delivers}Send it? *ok* or *no*, or tell me what to change.",
+        d.id
     );
     let id = send_bot_message(db, outbox, &cfg.self_chat(), &text, "offer", json!({ "draft_id": d.id }))?;
     db.mark_draft_offered(d.id, &id)
@@ -136,6 +147,12 @@ pub fn decide(
         "pending" => {}
         "sent" => return Ok(Some(format!("Draft #{} to *{name}* was already sent.", draft.id))),
         "superseded" => return Ok(Some(format!("Draft #{} was replaced or is out of date. Nothing sent.", draft.id))),
+        "unconfirmed" => {
+            return Ok(Some(format!(
+                "Draft #{} may already have reached *{name}*: WhatsApp did not confirm it. Check that chat.",
+                draft.id
+            )))
+        }
         "sending" => return Ok(Some(format!("Draft #{} is being sent.", draft.id))),
         _ => return Ok(Some(format!("Draft #{} was discarded.", draft.id))),
     }
@@ -156,7 +173,8 @@ pub fn decide(
         }
     }
     send_message(db, cfg, outbox, &draft.chat_jid, &draft.text, Some(draft.id), "whatsapp")?;
-    Ok(Some(format!("✅ Sent to *{name}* (draft #{}).", draft.id)))
+    let delivered = draft.request_id.map(|r| format!(" Request #{r} is delivered.")).unwrap_or_default();
+    Ok(Some(format!("✅ Sent to *{name}* (draft #{}).{delivered}", draft.id)))
 }
 
 fn which_one(db: &Db, waiting: &[DraftRow], approve: bool) -> Result<String> {
@@ -164,12 +182,17 @@ fn which_one(db: &Db, waiting: &[DraftRow], approve: bool) -> Result<String> {
     let mut out = String::from("Which one?");
     for d in waiting.iter().rev().take(10) {
         let name = chat_name(db, &d.chat_jid)?;
-        out.push_str(&format!("\n• *{word} {}* — {name}: {}", d.id, clip(&one_line(&d.text), 80)));
+        out.push_str(&format!("\n• *{word} {}* — {name}: {}{}", d.id, clip(&one_line(&d.text), 80), attached(d)));
     }
     Ok(out)
 }
 
-/// Send `text` to a contact and record it. The only path to a contact: the web UI's
+/// ` 📎 name` for a draft with a file.
+fn attached(d: &DraftRow) -> String {
+    d.file_path.as_deref().map(|p| format!(" 📎 {}", requests::file_name(p))).unwrap_or_default()
+}
+
+/// Send `text`, and the draft's file if it has one, to a contact and record it. The only path to a contact: the web UI's
 /// Approve & Send and the owner's "ok" both end here. A draft is claimed first, so
 /// approving it in two places sends it once.
 pub fn send_message(
@@ -181,24 +204,66 @@ pub fn send_message(
     draft_id: Option<i64>,
     origin: &str,
 ) -> Result<String> {
+    let draft = match draft_id {
+        Some(id) => db.draft(id)?,
+        None => None,
+    };
+    let file = match &draft {
+        Some(d) => requests::draft_file(cfg, d)?,
+        None => None,
+    };
+    if file.is_some() && text.chars().count() > requests::MAX_CAPTION {
+        bail!("the text under a file can have at most {} characters", requests::MAX_CAPTION);
+    }
+    if file.is_none() && text.trim().is_empty() {
+        bail!("nothing to send");
+    }
     if let Some(id) = draft_id {
         if !db.claim_draft(id)? {
             bail!("draft #{id} is no longer pending");
         }
     }
-    let message_id = match outbox.send_text(jid, text) {
+    let result = match &file {
+        Some(f) => outbox.send_file(jid, &f.path, text),
+        None => outbox.send_text(jid, text),
+    };
+    let message_id = match result {
         Ok(id) => id,
         Err(e) => {
+            db.audit_send_failure(jid, origin, &format!("{e:#}"), text, json!({ "draft_id": draft_id }))?;
+            // It may have gone out: never offer to send it a second time.
+            if maybe_sent(&e) {
+                if let Some(id) = draft_id {
+                    db.mark_draft_unconfirmed(id)?;
+                }
+                return Err(e.context("WhatsApp did not confirm the message; check the chat before sending it again"));
+            }
             if let Some(id) = draft_id {
                 db.release_draft(id)?;
             }
-            db.audit_send_failure(jid, origin, &format!("{e:#}"), text, json!({ "draft_id": draft_id }))?;
             return Err(e.context("send failed"));
         }
     };
     if let Some(id) = draft_id {
         db.mark_draft_sent(id, text, &message_id)?;
     }
+    if let Some(id) = draft.as_ref().and_then(|d| d.request_id) {
+        if let Err(e) = requests::update(db, id, Some("delivered"), None, None, origin) {
+            warn!(request = id, error = %format!("{e:#}"), "could not mark the request delivered");
+        }
+    }
+    // Stored the way ingest stores the same message from the phone.
+    let (kind, stored) = match &file {
+        Some(f) => {
+            let (kind, label) = match file_kind(&f.path).0 {
+                "image" => ("image", "[image]".to_string()),
+                "video" => ("video", "[video]".to_string()),
+                _ => ("document", format!("[doc: {}]", requests::file_name(&f.name))),
+            };
+            (kind, format!("{label} {text}").trim_end().to_string())
+        }
+        None => ("text", text.to_string()),
+    };
     db.insert_message(
         &Message {
             message_id: message_id.clone(),
@@ -206,9 +271,9 @@ pub fn send_message(
             sender_jid: cfg.self_chat(),
             sender_name: None,
             from_me: true,
-            kind: "text".into(),
-            text: Some(text.to_string()),
-            media_path: None,
+            kind: kind.into(),
+            text: Some(stored),
+            media_path: file.as_ref().map(|f| f.path.to_string_lossy().into_owned()),
             transcript: None,
             timestamp: now_secs(),
         },
@@ -218,7 +283,8 @@ pub fn send_message(
     db.audit(
         "send",
         Some(jid),
-        &json!({ "draft_id": draft_id, "message_id": message_id, "chars": text.chars().count(), "from": origin }),
+        &json!({ "draft_id": draft_id, "message_id": message_id, "chars": text.chars().count(), "from": origin,
+                 "file": file.as_ref().map(|f| &f.name) }),
     )?;
     info!(chat = %jid, draft = ?draft_id, origin, "message sent");
     Ok(message_id)
@@ -246,15 +312,22 @@ mod tests {
     struct Sent {
         log: Mutex<Vec<(String, String)>>,
         down: bool,
+        lost: bool,
     }
     impl Outbox for Sent {
         fn send_text(&self, jid: &str, text: &str) -> Result<String> {
             if self.down && jid != ME {
                 bail!("daemon said 500");
             }
+            if self.lost && jid != ME {
+                bail!("POST /api/send returned HTTP 500: send timed out (30s)");
+            }
             let mut log = self.log.lock().unwrap();
             log.push((jid.into(), text.into()));
             Ok(format!("OUT{}", log.len()))
+        }
+        fn send_file(&self, jid: &str, path: &std::path::Path, caption: &str) -> Result<String> {
+            self.send_text(jid, &format!("FILE {} {caption}", path.file_name().unwrap().to_string_lossy()))
         }
     }
     impl Sent {
@@ -287,6 +360,67 @@ mod tests {
             timestamp: ts,
         };
         db.insert_message(&m, Source::Live).unwrap();
+    }
+
+    #[test]
+    fn a_file_delivers_its_request_once() {
+        let (mut db, mut cfg) = setup();
+        let dir = std::env::temp_dir().join(format!("pilot-deliver-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("banner.png"), "png").unwrap();
+        cfg.requests.files_dir = dir.clone();
+        let out = Sent::default();
+        let r = requests::add(&mut db, ANA, "Banner", None, "ui").unwrap();
+        let draft = |db: &mut Db, text: &str| {
+            let file = Some(requests::find_file(&cfg, "banner").unwrap());
+            let extra = crate::db::DraftExtra { file, request_id: Some(r.id) };
+            let id = db.insert_draft_with(ANA, None, text, "assistant", None, &extra).unwrap();
+            offer(db, &cfg, &out, id).unwrap();
+        };
+        draft(&mut db, "Segue!");
+        let shown = out.to(ME).pop().unwrap();
+        assert!(
+            shown.contains("📎 banner.png (1 KB)\n\nSegue!") && shown.contains("Delivers request #1: Banner"),
+            "{shown}"
+        );
+
+        // The file changed after it was shown: nothing goes out, and the draft can be redone.
+        std::fs::write(dir.join("banner.png"), "another png").unwrap();
+        let m = CommandMsg {
+            message_id: "X".into(),
+            chat_jid: ME.into(),
+            sender_jid: ME.into(),
+            from_me: true,
+            text: "ok".into(),
+            timestamp: now_secs(),
+            reply_to: None,
+        };
+        let e = decide(&mut db, &cfg, &out, &m, Verdict::Approve(None)).unwrap_err();
+        assert!(e.to_string().contains("changed"), "{e}");
+        assert!(out.to(ANA).is_empty());
+
+        draft(&mut db, "");
+        assert!(out.to(ME).pop().unwrap().contains("only the file"));
+        let said = say(&mut db, &cfg, &out, "ok", None).unwrap();
+        assert!(said.contains("Request #1 is delivered"), "{said}");
+        assert_eq!(out.to(ANA), ["FILE banner.png "]);
+        assert_eq!(db.request(r.id).unwrap().unwrap().status, "delivered");
+        let (msgs, _) = db.messages_after(ANA, now_secs() - 5, 5).unwrap();
+        assert_eq!((msgs[0].kind.as_str(), msgs[0].text.as_deref()), ("image", Some("[image]")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unconfirmed_send_is_never_repeated() {
+        let (mut db, cfg) = setup();
+        let mut out = Sent { lost: true, ..Default::default() };
+        let id = offered(&mut db, &cfg, &out, ANA, "Oi");
+        assert!(send_message(&mut db, &cfg, &out, ANA, "Oi", Some(id), "ui").is_err());
+        assert_eq!(db.draft(id).unwrap().unwrap().status, "unconfirmed");
+        out.lost = false;
+        let said = say(&mut db, &cfg, &out, &format!("ok {id}"), None).unwrap();
+        assert!(said.contains("may already have reached *Ana*"), "{said}");
+        assert!(out.to(ANA).is_empty());
     }
 
     fn offered(db: &mut Db, cfg: &Config, out: &Sent, chat: &str, text: &str) -> i64 {

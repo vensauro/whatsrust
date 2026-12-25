@@ -1486,13 +1486,49 @@ impl WhatsAppBridge {
         payload_json: &str,
         payload_blob: Option<Vec<u8>>,
     ) -> Result<String> {
+        self.enqueue_and_wait_for(
+            jid,
+            op_kind,
+            payload_json,
+            payload_blob,
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    /// Send an image, video or document and wait until WhatsApp accepts it. Returns the
+    /// message id. After a timeout the job stays queued and may still be sent.
+    pub async fn send_media_with_id(
+        &self,
+        jid: &str,
+        op_kind: crate::outbound::OutboundOpKind,
+        data: Vec<u8>,
+        payload: &crate::outbound::MediaPayload,
+        wait: Duration,
+    ) -> Result<String> {
+        if data.is_empty() {
+            anyhow::bail!("cannot send an empty file (0 bytes)");
+        }
+        let payload = serde_json::to_string(payload)?;
+        self.enqueue_and_wait_for(jid, op_kind, &payload, Some(data), wait)
+            .await
+    }
+
+    async fn enqueue_and_wait_for(
+        &self,
+        jid: &str,
+        op_kind: crate::outbound::OutboundOpKind,
+        payload_json: &str,
+        payload_blob: Option<Vec<u8>>,
+        wait: Duration,
+    ) -> Result<String> {
         // Subscribe BEFORE enqueue to avoid race with fast worker
         let mut rx = self.event_tx.subscribe();
         let job_id = self
             .enqueue_op(jid, op_kind, payload_json, payload_blob)
             .await?;
 
-        let timeout = tokio::time::timeout(Duration::from_secs(30), async {
+        let timeout = tokio::time::timeout(wait, async {
             loop {
                 match rx.recv().await {
                     Ok(evt) => {
@@ -1520,7 +1556,9 @@ impl WhatsAppBridge {
                 }
             }
         });
-        timeout.await.context("send timed out (30s)")?
+        timeout
+            .await
+            .with_context(|| format!("send timed out ({}s)", wait.as_secs()))?
     }
 
     /// Enqueue an outbound job and wake the worker. Returns the job_id.

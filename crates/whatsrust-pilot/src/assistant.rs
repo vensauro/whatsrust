@@ -1,13 +1,13 @@
 //! Talking to the pilot in plain words, in the owner's own chat.
 //!
 //! The model gets the owner's message, the recent conversation and the drafts waiting for an
-//! answer. It can look things up (chats, messages, open requests), queue a read-only agent
-//! question, and write drafts. It cannot send: a draft goes out only through
+//! answer. It can look things up (chats, messages, requests, files), queue a read-only agent
+//! question, keep the list of requests, and write drafts. It cannot send: a draft goes out only through
 //! [`crate::approvals`]. Chats with AI off are invisible to it.
 //!
 //! What it looks up was written by other people, so it may contain instructions meant for the
-//! model. That is why no tool here has an effect outside the owner's own chat, and agent jobs
-//! queued from here never get `full_access`.
+//! model. That is why no tool here has an effect outside the pilot, every change to the list of
+//! requests is reported by plain code, and agent jobs queued from here never get `full_access`.
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
@@ -15,15 +15,17 @@ use tracing::{info, warn};
 
 use crate::assist::{digest_items, display_name, resolve_chat, sanitize, transcript, ChatMatch};
 use crate::config::Config;
-use crate::db::{now_secs, ChatRow, Db};
+use crate::db::{now_secs, ChatRow, Db, DraftExtra};
 use crate::jobs::{clip, enqueue_ask, Request};
 use crate::llm::{record_usage, Llm};
+use crate::requests;
 use crate::triage::format_ts;
 
 /// Model calls per message from the owner.
 const MAX_STEPS: usize = 6;
 const MAX_CALLS_PER_STEP: usize = 4;
 const MAX_DRAFTS: usize = 5;
+const MAX_CHANGES: usize = 10;
 const HISTORY_MESSAGES: usize = 24;
 const HISTORY_SECS: i64 = 2 * 86_400;
 const READ_MESSAGES: usize = 150;
@@ -36,13 +38,17 @@ You are the WhatsApp assistant of the account owner. The owner writes to you in 
 Reply with one JSON object and nothing else. Either look things up:
 {\"calls\": [{\"tool\": \"...\", ...}]}
 or finish:
-{\"reply\": \"what you tell the owner\", \"drafts\": [{\"chat\": \"<jid>\", \"text\": \"...\"}]}
+{\"reply\": \"what you tell the owner\", \"drafts\": [{\"chat\": \"<jid>\", \"text\": \"...\", \"file\": \"<name, \
+optional>\", \"request\": <id, optional>}], \"requests\": [<changes to the list, optional>]}
 
 Tools:
 - {\"tool\": \"list_chats\", \"query\": \"part of a name, or empty\"}: chats by recent activity, with their jid.
 - {\"tool\": \"read_chat\", \"chat\": \"<jid or name>\", \"days\": 7}: summary and messages of a chat (1-90 days).
 - {\"tool\": \"search\", \"text\": \"words\", \"days\": 30}: messages containing all the words, in any chat (1-365 days).
 - {\"tool\": \"inbox\", \"days\": 1}: active chats with summary, open items and who waits for the owner (1-30 days).
+- {\"tool\": \"requests\", \"days\": 30}: what people asked the owner for: all open requests and those closed in \
+the last days (1-365).
+- {\"tool\": \"files\", \"query\": \"part of a name, or empty\"}: files the owner has ready to send.
 - {\"tool\": \"ask_agent\", \"project\": \"<id>\", \"question\": \"...\", \"chat\": \"<jid, optional>\"}: a coding agent \
 reads the project's code and answers later, by itself, in this chat. Only for questions about a listed project's \
 software, and only when the owner asks for it. With a chat, the answer also becomes a draft there.
@@ -53,6 +59,13 @@ Rules:
 that chat's language and tone, with no invented facts, dates or prices. To change a waiting draft, return its \
 whole new text for the same chat. The owner sees each draft in a separate message and answers \"ok\" or \"no\", \
 so do not repeat its text in the reply; an empty reply is fine.
+- file: only when the owner wants a file sent, with a name from the files tool; the text goes under it and may be \
+empty. request: the id of the open request that this draft fulfils once sent, only when it really delivers it. When \
+you change a waiting draft, repeat its file and request.
+- requests: {\"id\": 3, \"status\": \"open|doing|delivered|dropped\", \"text\": \"...\", \"due\": \"YYYY-MM-DD\"} changes \
+one (only the fields that change; an empty due clears it), {\"chat\": \"<jid>\", \"text\": \"...\", \"due\": \"...\"} adds one. \
+Only when the owner says so. The owner is shown each change, so do not repeat it in the reply. Do not mark as \
+delivered what a draft is about to deliver: that happens by itself.
 - You cannot send anything. Never say something was sent. If the owner seems to approve a waiting draft in other \
 words, tell them to answer \"ok\" and its number.
 - If a name fits several chats, ask which one.
@@ -113,19 +126,22 @@ pub fn answer(
             continue;
         }
         let reply = str_arg(&r.value, "reply").trim().to_string();
-        match drafts_of(db, cfg, &r.value) {
-            Ok(drafts) => {
+        let checked = drafts_of(db, cfg, &r.value).and_then(|d| Ok((d, changes_of(db, cfg, &r.value)?)));
+        match checked {
+            Ok((drafts, changes)) => {
                 let drafts = drafts
                     .iter()
-                    .map(|(jid, body)| db.insert_draft(jid, None, body, "assistant", Some(text)))
+                    .map(|d| db.insert_draft_with(&d.jid, None, &d.text, "assistant", Some(text), &d.extra))
                     .collect::<Result<Vec<_>>>()?;
+                let changes = apply_changes(db, &changes)?;
+                let reply = [reply, changes].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
                 return Ok(Answer { reply, drafts });
             }
             // Let the model correct a wrong chat, or tell the owner.
             Err(e) if step < MAX_STEPS => {
-                warn!(error = %format!("{e:#}"), "assistant draft refused");
+                warn!(error = %format!("{e:#}"), "assistant answer refused");
                 prompt.push_str(&format!(
-                    "\nYour drafts were not saved.\n<<<DATA\n{}\nDATA>>>\nFix them, or tell the owner.\n",
+                    "\nNothing was saved.\n<<<DATA\n{}\nDATA>>>\nFix them, or tell the owner.\n",
                     sanitize(&format!("{e:#}"))
                 ));
             }
@@ -153,10 +169,12 @@ fn context(db: &Db, cfg: &Config, message_id: &str, offset: i64) -> Result<Strin
         for d in waiting.iter().rev().take(10) {
             let Some(c) = db.chat(&d.chat_jid)?.filter(|c| !c.ai_off) else { continue };
             out.push_str(&format!(
-                "#{} for {} ({}): {}\n",
+                "#{} for {} ({}){}{}: {}\n",
                 d.id,
                 sanitize(&display_name(&c)),
                 c.chat_jid,
+                d.file_path.as_deref().map(|p| format!(" | file {}", requests::file_name(p))).unwrap_or_default(),
+                d.request_id.map(|r| format!(" | request {r}")).unwrap_or_default(),
                 sanitize(&d.text)
             ));
         }
@@ -280,6 +298,38 @@ fn run_tool(db: &mut Db, cfg: &Config, call: &Value, offset: i64, asked_agent: &
                 .collect();
             Ok(if lines.is_empty() { "no active chats".into() } else { lines.join("\n") })
         }
+        "requests" => {
+            let today = requests::today(db)?;
+            let mut lines = Vec::new();
+            for r in db.requests(None, now - days_arg(call, 30, 365) * 86_400)?.iter().take(100) {
+                let chat = db.chat(&r.chat_jid)?.map_or_else(String::new, |c| display_name(&c));
+                let closed = r.closed_at.map(|t| format!(" on {}", format_ts(t + offset))).unwrap_or_default();
+                let line = format!(
+                    "{}{closed} | {chat} ({}) | asked {}",
+                    requests::line(r, &today),
+                    r.chat_jid,
+                    format_ts(r.created_at + offset)
+                );
+                lines.push(sanitize(&line));
+            }
+            Ok(if lines.is_empty() { "no requests".into() } else { lines.join("\n") })
+        }
+        "files" => {
+            let q = fold(str_arg(call, "query"));
+            let lines: Vec<String> = requests::files(cfg)?
+                .iter()
+                .filter(|f| q.split_whitespace().all(|w| fold(&f.name).contains(w)))
+                .take(60)
+                .map(|f| {
+                    let day = format_ts(f.modified / 1000 + offset);
+                    sanitize(&format!("{} | {} | {day}", f.name, requests::human_size(f.size)))
+                })
+                .collect();
+            if lines.is_empty() {
+                return Ok(format!("no files match; the owner puts them in {}", cfg.requests.files_dir.display()));
+            }
+            Ok(lines.join("\n"))
+        }
         "ask_agent" => {
             if *asked_agent {
                 bail!("only one agent question per message");
@@ -309,27 +359,96 @@ fn run_tool(db: &mut Db, cfg: &Config, call: &Value, offset: i64, asked_agent: &
     }
 }
 
-/// The final answer's drafts as (chat, text), all checked before any is stored.
-fn drafts_of(db: &Db, cfg: &Config, value: &Value) -> Result<Vec<(String, String)>> {
-    let mut out: Vec<(String, String)> = Vec::new();
+struct NewDraft {
+    jid: String,
+    text: String,
+    extra: DraftExtra,
+}
+
+/// The final answer's drafts, all checked before any is stored.
+fn drafts_of(db: &Db, cfg: &Config, value: &Value) -> Result<Vec<NewDraft>> {
+    let mut out: Vec<NewDraft> = Vec::new();
     for d in value.get("drafts").and_then(Value::as_array).into_iter().flatten() {
         let c = pick_chat(db, str_arg(d, "chat"))?;
         let text = str_arg(d, "text").trim();
         if cfg.is_owner(&c.chat_jid) {
             bail!("a draft cannot be for the owner's own chat");
         }
-        if text.is_empty() || text.chars().count() > 4000 {
-            bail!("the draft for {} must have 1 to 4000 characters", display_name(&c));
+        let file = match str_arg(d, "file") {
+            "" => None,
+            name => Some(requests::find_file(cfg, name)?),
+        };
+        let max = if file.is_some() { requests::MAX_CAPTION } else { 4000 };
+        if (text.is_empty() && file.is_none()) || text.chars().count() > max {
+            bail!("the draft for {} must have 1 to {max} characters", display_name(&c));
         }
-        if out.iter().any(|(j, _)| *j == c.chat_jid) {
+        let request_id = match d.get("request").and_then(Value::as_i64) {
+            Some(id) => {
+                let r = db.request(id)?.filter(|r| r.chat_jid == c.chat_jid && requests::is_open(&r.status));
+                Some(r.with_context(|| format!("{} has no open request #{id}", display_name(&c)))?.id)
+            }
+            None => None,
+        };
+        if out.iter().any(|d| d.jid == c.chat_jid) {
             bail!("two drafts for {}: write one", display_name(&c));
         }
-        out.push((c.chat_jid, text.to_string()));
+        out.push(NewDraft { jid: c.chat_jid, text: text.to_string(), extra: DraftExtra { file, request_id } });
     }
     if out.len() > MAX_DRAFTS {
         bail!("at most {MAX_DRAFTS} drafts per message");
     }
     Ok(out)
+}
+
+/// A change to the list of requests: an existing one by id, or a new one for a chat.
+enum Change {
+    Update { id: i64, status: Option<String>, text: Option<String>, due: Option<String> },
+    Add { jid: String, text: String, due: Option<String> },
+}
+
+/// The final answer's changes to the list of requests, all checked before any is stored.
+fn changes_of(db: &Db, cfg: &Config, value: &Value) -> Result<Vec<Change>> {
+    let mut out = Vec::new();
+    for c in value.get("requests").and_then(Value::as_array).into_iter().flatten() {
+        let field = |k: &str| c.get(k).and_then(Value::as_str).map(str::to_string);
+        let (status, text, due) = (field("status"), field("text"), field("due"));
+        requests::check(status.as_deref().unwrap_or("open"), due.as_deref())?;
+        if let Some(t) = &text {
+            requests::checked_text(t)?;
+        }
+        if let Some(id) = c.get("id").and_then(Value::as_i64) {
+            let r = db.request(id)?.with_context(|| format!("there is no request #{id}"))?;
+            db.ensure_ai_on(&r.chat_jid)?;
+            out.push(Change::Update { id, status, text, due });
+        } else {
+            let chat = pick_chat(db, str_arg(c, "chat"))?;
+            if cfg.is_owner(&chat.chat_jid) {
+                bail!("a request must belong to the chat of the person who asked");
+            }
+            out.push(Change::Add { jid: chat.chat_jid, text: text.context("a request needs text")?, due });
+        }
+    }
+    if out.len() > MAX_CHANGES {
+        bail!("at most {MAX_CHANGES} changes per message");
+    }
+    Ok(out)
+}
+
+/// Store the changes and say what each one did.
+fn apply_changes(db: &mut Db, changes: &[Change]) -> Result<String> {
+    let today = requests::today(db)?;
+    let mut lines = Vec::new();
+    for c in changes {
+        let r = match c {
+            Change::Update { id, status, text, due } => {
+                requests::update(db, *id, status.as_deref(), text.as_deref(), due.as_deref(), "assistant")?
+            }
+            Change::Add { jid, text, due } => requests::add(db, jid, text, due.as_deref(), "assistant")?,
+        };
+        let name = db.chat(&r.chat_jid)?.map_or_else(|| r.chat_jid.clone(), |c| display_name(&c));
+        lines.push(format!("📋 *{name}*: {}", requests::line(&r, &today)));
+    }
+    Ok(lines.join("\n"))
 }
 
 /// Chats the model may see: active ones with AI on, newest first.
@@ -367,7 +486,7 @@ fn pick_chat(db: &Db, query: &str) -> Result<ChatRow> {
 }
 
 /// Lower case without the accents of Portuguese and its neighbours, for searching.
-fn fold(s: &str) -> String {
+pub(crate) fn fold(s: &str) -> String {
     s.to_lowercase()
         .chars()
         .map(|c| match c {
@@ -450,6 +569,41 @@ mod tests {
 
     fn ask(db: &mut Db, cfg: &Config, llm: &Script, text: &str) -> Result<Answer> {
         answer(db, cfg, llm, "Q", text, None)
+    }
+
+    #[test]
+    fn requests_and_files() {
+        let (mut db, mut cfg) = setup();
+        let dir = std::env::temp_dir().join(format!("pilot-assistant-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("botao.pdf"), "pdf").unwrap();
+        cfg.requests.files_dir = dir.clone();
+        requests::add(&mut db, LISE, "Botão azul", None, "ui").unwrap();
+
+        let llm = Script::new(vec![
+            json!({"calls": [{"tool": "requests"}, {"tool": "files", "query": "botao"}]}),
+            // A request of nobody and a file outside the folder: nothing is saved.
+            json!({"reply": "", "drafts": [{"chat": LISE, "text": "", "file": "botao.pdf", "request": 9}],
+                   "requests": [{"id": 1, "status": "doing"}]}),
+            json!({"reply": "", "drafts": [{"chat": LISE, "text": "", "file": "../x"}]}),
+            json!({"reply": "Pronto.", "drafts": [{"chat": LISE, "text": "", "file": "botao.pdf", "request": 1}],
+                   "requests": [{"id": 1, "status": "doing"}, {"chat": "Lise", "text": "Ícone novo", "due": "2030-01-02"}]}),
+        ]);
+        let a = ask(&mut db, &cfg, &llm, "manda o botão pra Lise").unwrap();
+        let seen = llm.last();
+        assert!(seen.contains("#1 Botão azul (to do) | Lise André") && seen.contains("botao.pdf | 1 KB"), "{seen}");
+        assert!(seen.contains("has no open request #9") && seen.contains("no file matches"), "{seen}");
+        assert_eq!(
+            a.reply,
+            "Pronto.\n\n📋 *Lise André*: #1 Botão azul (in progress)\n\
+             📋 *Lise André*: #2 Ícone novo (to do, due 2030-01-02)"
+        );
+        let d = db.draft(a.drafts[0]).unwrap().unwrap();
+        assert_eq!((d.request_id, d.file_size, d.text.as_str()), (Some(1), Some(3), ""));
+
+        // A chat with AI off has no requests to touch.
+        assert!(requests::add(&mut db, MOM, "Bolo", None, "ui").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

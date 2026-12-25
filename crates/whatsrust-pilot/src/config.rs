@@ -43,6 +43,8 @@ pub struct Config {
     pub jobs: JobsSection,
     #[serde(default)]
     pub assistant: AssistantSection,
+    #[serde(default)]
+    pub requests: RequestsSection,
     /// Folder of the config file; `.env` is looked up here (then in the working directory).
     #[serde(skip)]
     pub base_dir: PathBuf,
@@ -343,6 +345,28 @@ impl Default for JobsSection {
     }
 }
 
+/// Client requests and the files that can go with a draft.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestsSection {
+    /// Let triage find requests in the conversations and close the delivered ones.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// The only folder a draft can take a file from (relative to the config file's folder).
+    #[serde(default = "default_files_dir")]
+    pub files_dir: PathBuf,
+}
+
+impl Default for RequestsSection {
+    fn default() -> Self {
+        Self { enabled: true, files_dir: default_files_dir() }
+    }
+}
+
+fn default_files_dir() -> PathBuf {
+    "entregas".into()
+}
+
 /// Talking to the pilot in the owner's own chat, and approving drafts there.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -459,6 +483,9 @@ impl Config {
         let base = &std::path::absolute(base).with_context(|| format!("resolving {}", base.display()))?;
         if cfg.pilot.db.is_relative() {
             cfg.pilot.db = base.join(&cfg.pilot.db);
+        }
+        if cfg.requests.files_dir.is_relative() {
+            cfg.requests.files_dir = base.join(&cfg.requests.files_dir);
         }
         if let Some(dir) = cfg.jobs.worktree_dir.as_mut().filter(|d| d.is_relative()) {
             *dir = base.join(&*dir);

@@ -266,3 +266,13 @@ fieldset.sub legend { font-size: 12px; color: var(--muted); padding: 0 4px; }
 .badge.audit-agent { color: var(--violet); }
 .badge.audit-command { color: var(--info); }
 .badge.audit-send { color: var(--accent); }
+
+/* requests */
+.requests { list-style: none; padding: 0; margin: 0 0 12px; display: flex; flex-direction: column; gap: 6px; }
+.request { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; overflow-wrap: anywhere; }
+.request.closed { opacity: 0.7; }
+.request-actions { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 4px; }
+.badge.request-doing { color: var(--info); }
+.badge.request-delivered { color: var(--accent); }
+.late { color: var(--danger); }
+.draft-file { margin-top: 4px; color: var(--text); }

@@ -24,10 +24,12 @@ use crate::config::{same_user, Config, ConfigHandle};
 use crate::db::{now_secs, ChatRow, Db, Message, ProjectSource, Source};
 use crate::http::DaemonClient;
 use crate::jobs::Request;
+use crate::requests;
 use crate::triage::Triage;
 
 /// Commands the router runs. `/ai` is not in `config::COMMANDS`: only the owner may use it.
-const RUNNABLE: &[&str] = &["help", "resume", "digest", "draft", "tag", "ai", "ask", "fix", "jobs", "cancel"];
+const RUNNABLE: &[&str] =
+    &["help", "resume", "digest", "draft", "requests", "pedidos", "tag", "ai", "ask", "fix", "jobs", "cancel"];
 const MAX_AGE_SECS: i64 = 600;
 
 /// Starts every message the pilot sends to the owner. A message with it is never answered, or the
@@ -102,11 +104,17 @@ pub fn parse(text: &str) -> Option<(String, String)> {
 /// Where command replies are sent.
 pub trait Outbox: Send {
     fn send_text(&self, jid: &str, text: &str) -> Result<String>;
+    fn send_file(&self, _jid: &str, _path: &std::path::Path, _caption: &str) -> Result<String> {
+        bail!("files cannot be sent here")
+    }
 }
 
 impl Outbox for DaemonClient {
     fn send_text(&self, jid: &str, text: &str) -> Result<String> {
         DaemonClient::send_text(self, jid, text)
+    }
+    fn send_file(&self, jid: &str, path: &std::path::Path, caption: &str) -> Result<String> {
+        DaemonClient::send_file(self, jid, path, caption)
     }
 }
 
@@ -384,6 +392,27 @@ impl Commands {
             }
             "ask" => self.ask(args, m),
             "fix" => self.fix(args, m),
+            "requests" | "pedidos" => {
+                let words: Vec<&str> = args.split_whitespace().collect();
+                let (status, id) = match words.as_slice() {
+                    [] => return requests::whatsapp_list(self.triage.db(), i64::MAX),
+                    ["all"] => return requests::whatsapp_list(self.triage.db(), now_secs() - 30 * 86_400),
+                    [status, id] => (*status, id.trim_start_matches('#').parse::<i64>().ok()),
+                    _ => ("", None),
+                };
+                let status = match status {
+                    "done" | "delivered" => "delivered",
+                    "drop" | "dropped" => "dropped",
+                    "open" | "doing" => status,
+                    _ => "",
+                };
+                let (Some(id), false) = (id, status.is_empty()) else {
+                    bail!("usage: /requests, /requests all, or /requests <doing|done|drop|open> <number>");
+                };
+                let db = self.triage.db_mut();
+                let r = requests::update(db, id, Some(status), None, None, "command")?;
+                Ok(requests::line(&r, &requests::today(db)?))
+            }
             "jobs" => {
                 let jobs = self.triage.db().jobs(None, 8)?;
                 if jobs.is_empty() {
@@ -634,6 +663,7 @@ Commands (replies come here, to your own chat):
 /resume <chat> — summary and open items of a chat (name or number). In a chat: /resume
 /digest [project|unassigned] [24h|3d] — what happened, chats that need you first
 /draft <chat>: <instruction> — draft a reply for you to approve. In a chat: /draft <instruction>
+/requests — what people asked you for; /requests doing|done|drop <number> changes one, /requests all adds the closed ones
 /tag <chat> <project|none> — set a chat's project. In a chat: /tag <project>
 /ai off <chat> — keep AI out of a chat; /ai on <chat> undoes it, /ai lists them
 /ask <project> <question> — a coding agent reads the project (read-only) and answers here. In a chat: /ask <question>, the answer is also saved as a draft

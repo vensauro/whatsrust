@@ -196,7 +196,7 @@ Output:
 | `POST /api/edit` | `{jid, id, text}` |
 | `POST /api/react` | `{jid, id, emoji}` |
 | `POST /api/revoke` | `{jid, id}` |
-| `POST /api/image` | `{jid, data, mime?, caption?}` |
+| `POST /api/image` | `{jid, data, mime?, caption?}` (image, video, doc: `?sync=true` waits and returns the message `id`) |
 | `POST /api/video` | `{jid, data, mime?, caption?}` |
 | `POST /api/audio` | `{jid, data}` |
 | `POST /api/poll` | `{jid, question, options, selectable_count}` |

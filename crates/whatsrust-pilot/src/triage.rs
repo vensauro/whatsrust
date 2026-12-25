@@ -212,6 +212,13 @@ impl Triage {
             Some(t) => format!("{}{user}", request_instructions(&cfg, &t.projects)),
             None => user,
         };
+        // Not in the owner's own chat: nobody asks them for anything there.
+        let track = cfg.requests.enabled && !cfg.is_owner(&chat.chat_jid);
+        let user = if track {
+            format!("{}{user}", crate::requests::triage_instructions(&self.db, &chat.chat_jid)?)
+        } else {
+            user
+        };
         let reply = self.call_llm(&cfg, &user)?;
         crate::llm::record_usage(&mut self.db, &cfg, &reply)?;
         let mut result = parse_result(&reply.value, &cfg)?;
@@ -235,6 +242,10 @@ impl Triage {
             model: reply.model.clone(),
             created_at: 0,
         })?;
+
+        if track {
+            crate::requests::apply_triage(&mut self.db, &chat.chat_jid, &reply.value)?;
+        }
 
         let mut project_id = project_id;
         if classify {

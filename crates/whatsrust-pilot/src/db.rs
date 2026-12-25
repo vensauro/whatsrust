@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS messages (
@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS drafts (
     text             TEXT NOT NULL,
     source           TEXT NOT NULL,           -- llm (triage) | llm:ui | llm:command
     instruction      TEXT,                    -- what the owner asked for, if anything
-    status           TEXT NOT NULL,           -- pending | sending | sent | discarded | superseded
+    status           TEXT NOT NULL,           -- pending | sending | sent | unconfirmed | discarded | superseded
     created_at       INTEGER NOT NULL,
     updated_at       INTEGER NOT NULL,
     sent_message_id  TEXT,
@@ -138,6 +138,28 @@ const SCHEMA_V6: &str = "
 ALTER TABLE jobs ADD COLUMN branch TEXT;
 ALTER TABLE jobs ADD COLUMN pr_url TEXT;
 ALTER TABLE jobs ADD COLUMN test_status TEXT;   -- passed | failed | none
+";
+
+const SCHEMA_V10: &str = "
+-- What people asked the owner to make, do or send.
+CREATE TABLE requests (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_jid    TEXT NOT NULL,
+    text        TEXT NOT NULL,
+    due         TEXT,                          -- YYYY-MM-DD
+    status      TEXT NOT NULL DEFAULT 'open',  -- open | doing | delivered | dropped
+    source      TEXT NOT NULL,                 -- ai | owner
+    locked      INTEGER NOT NULL DEFAULT 0,    -- 1 = the owner reopened it: triage must not close it
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    closed_at   INTEGER
+);
+CREATE INDEX requests_by_chat ON requests(chat_jid, status);
+-- A file to send with the draft, as it was when the draft was written, and the request it delivers.
+ALTER TABLE drafts ADD COLUMN file_path TEXT;
+ALTER TABLE drafts ADD COLUMN file_size INTEGER;
+ALTER TABLE drafts ADD COLUMN file_modified INTEGER;
+ALTER TABLE drafts ADD COLUMN request_id INTEGER;
 ";
 
 const SCHEMA_V9: &str = "
@@ -320,6 +342,9 @@ impl Db {
         }
         if version < 9 {
             conn.execute_batch(&format!("BEGIN; {SCHEMA_V9} PRAGMA user_version = 9; COMMIT;"))?;
+        }
+        if version < 10 {
+            conn.execute_batch(&format!("BEGIN; {SCHEMA_V10} PRAGMA user_version = 10; COMMIT;"))?;
         }
         // Only when something changed: writing user_version is a commit that bumps every other
         // connection's `data_version`, which the web UI reads as "the database changed".
@@ -998,6 +1023,19 @@ impl Db {
         source: &str,
         instruction: Option<&str>,
     ) -> Result<i64> {
+        self.insert_draft_with(chat_jid, reply_to, text, source, instruction, &DraftExtra::default())
+    }
+
+    /// [`Self::insert_draft`] with a file or the request it delivers.
+    pub fn insert_draft_with(
+        &mut self,
+        chat_jid: &str,
+        reply_to: Option<&str>,
+        text: &str,
+        source: &str,
+        instruction: Option<&str>,
+        extra: &DraftExtra,
+    ) -> Result<i64> {
         let tx = self.conn.transaction()?;
         let now = now_secs();
         tx.execute(
@@ -1005,9 +1043,21 @@ impl Db {
             params![chat_jid, now],
         )?;
         tx.execute(
-            "INSERT INTO drafts (chat_jid, reply_to, text, source, instruction, status, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?6)",
-            params![chat_jid, reply_to, text, source, instruction, now],
+            "INSERT INTO drafts (chat_jid, reply_to, text, source, instruction, status, created_at, updated_at,
+                                 file_path, file_size, file_modified, request_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                chat_jid,
+                reply_to,
+                text,
+                source,
+                instruction,
+                now,
+                extra.file.as_ref().map(|f| f.path.to_string_lossy()),
+                extra.file.as_ref().map(|f| f.size),
+                extra.file.as_ref().map(|f| f.modified),
+                extra.request_id
+            ],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
@@ -1099,6 +1149,15 @@ impl Db {
         )? > 0)
     }
 
+    /// A claimed draft whose send got no answer: it may have gone out, so it is never sent again.
+    pub fn mark_draft_unconfirmed(&mut self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE drafts SET status = 'unconfirmed', updated_at = ?2 WHERE id = ?1 AND status = 'sending'",
+            params![id, now_secs()],
+        )?;
+        Ok(())
+    }
+
     /// Give back a claimed draft that could not be sent, unless a newer one took its place.
     pub fn release_draft(&mut self, id: i64) -> Result<()> {
         self.conn.execute(
@@ -1109,6 +1168,49 @@ impl Db {
             params![id, now_secs()],
         )?;
         Ok(())
+    }
+
+    // ---- requests -----------------------------------------------------------------------
+
+    pub fn insert_request(&mut self, chat_jid: &str, text: &str, due: Option<&str>, source: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO requests (chat_jid, text, due, source, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![chat_jid, text, due, source, now_secs()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn request(&self, id: i64) -> Result<Option<RequestRow>> {
+        Ok(self
+            .conn
+            .query_row(&format!("SELECT {REQUEST_COLUMNS} FROM requests WHERE id = ?1"), params![id], request_row)
+            .optional()?)
+    }
+
+    pub fn update_request(&mut self, id: i64, status: &str, text: &str, due: Option<&str>, locked: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE requests SET text = ?3, due = ?4, locked = ?5, updated_at = ?6,
+                 closed_at = CASE WHEN ?2 IN ('open', 'doing') THEN NULL
+                                  WHEN status = ?2 THEN closed_at ELSE ?6 END,
+                 status = ?2
+             WHERE id = ?1",
+            params![id, status, text, due, locked, now_secs()],
+        )?;
+        Ok(())
+    }
+
+    /// Open requests (nearest date first), then those closed after `closed_since` (newest first),
+    /// of one chat or of all. Chats with AI off are left out.
+    pub fn requests(&self, chat_jid: Option<&str>, closed_since: i64) -> Result<Vec<RequestRow>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {REQUEST_COLUMNS} FROM requests
+             WHERE (?1 IS NULL OR chat_jid = ?1) AND (closed_at IS NULL OR closed_at > ?2)
+               AND chat_jid NOT IN (SELECT chat_jid FROM chats WHERE ai_off = 1)
+             ORDER BY closed_at IS NOT NULL, closed_at DESC, due IS NULL, due, id"
+        ))?;
+        let rows = stmt.query_map(params![chat_jid, closed_since], request_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     // ---- assistant ----------------------------------------------------------------------
@@ -1382,6 +1484,7 @@ impl Db {
             tx.execute("UPDATE messages SET sender_jid = ?2 WHERE sender_jid = ?1", params![alias, canonical])?;
             tx.execute("UPDATE summaries SET chat_jid = ?2 WHERE chat_jid = ?1", params![alias, canonical])?;
             tx.execute("UPDATE drafts SET chat_jid = ?2 WHERE chat_jid = ?1", params![alias, canonical])?;
+            tx.execute("UPDATE requests SET chat_jid = ?2 WHERE chat_jid = ?1", params![alias, canonical])?;
             // Fold the alias chat into the canonical one; the canonical side wins where both
             // have a value. Triage runs again over the merged history.
             tx.execute(
@@ -1467,10 +1570,55 @@ pub struct DraftRow {
     /// When it was shown in the owner's own chat, and by which message.
     pub offered_at: Option<i64>,
     pub offer_message_id: Option<String>,
+    /// A file to send with the text, and its size and date (ms) when the draft was written.
+    pub file_path: Option<String>,
+    pub file_size: Option<i64>,
+    pub file_modified: Option<i64>,
+    /// The request this draft delivers.
+    pub request_id: Option<i64>,
+}
+
+/// What a draft can carry besides its text.
+#[derive(Debug, Clone, Default)]
+pub struct DraftExtra {
+    pub file: Option<crate::requests::FileRef>,
+    pub request_id: Option<i64>,
+}
+
+/// Something a person asked the owner to make, do or send.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestRow {
+    pub id: i64,
+    pub chat_jid: String,
+    pub text: String,
+    pub due: Option<String>,
+    pub status: String,
+    pub source: String,
+    pub locked: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub closed_at: Option<i64>,
+}
+
+const REQUEST_COLUMNS: &str = "id, chat_jid, text, due, status, source, locked, created_at, updated_at, closed_at";
+
+fn request_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RequestRow> {
+    Ok(RequestRow {
+        id: r.get(0)?,
+        chat_jid: r.get(1)?,
+        text: r.get(2)?,
+        due: r.get(3)?,
+        status: r.get(4)?,
+        source: r.get(5)?,
+        locked: r.get(6)?,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+        closed_at: r.get(9)?,
+    })
 }
 
 const DRAFT_COLUMNS: &str = "id, chat_jid, reply_to, text, source, instruction, status, created_at, offered_at,
-    offer_message_id";
+    offer_message_id, file_path, file_size, file_modified, request_id";
 
 fn draft_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DraftRow> {
     Ok(DraftRow {
@@ -1484,6 +1632,10 @@ fn draft_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DraftRow> {
         created_at: r.get(7)?,
         offered_at: r.get(8)?,
         offer_message_id: r.get(9)?,
+        file_path: r.get(10)?,
+        file_size: r.get(11)?,
+        file_modified: r.get(12)?,
+        request_id: r.get(13)?,
     })
 }
 

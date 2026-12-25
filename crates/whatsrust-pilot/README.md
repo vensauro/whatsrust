@@ -116,6 +116,21 @@ only the text you were shown. When it is not clear which draft you mean, the pil
 *ok 12*, or replying to the draft's message, always is. If someone wrote in that chat after the draft,
 it tells you first.
 
+**Requests.** The pilot keeps a list of what people asked you to make, do or send. It finds them
+while it summarizes the chats and closes the ones you delivered; when it gets one wrong, correct
+it on the *Requests* page or in plain words: "what am I behind on?", "the banner for Ana is in
+progress", "Bia asked for a new logo by Friday". `/requests` shows the list. A request you reopen
+is only closed again by you or by a delivery you approved. Chats with AI off are not in the list.
+
+**Files.** Put what is ready to send in the `entregas` folder next to `pilot.toml`
+(`requests.files_dir`), then "send the banner to Ana". The draft shows the file's name and size and
+the request it delivers; your *ok* sends it and marks the request as delivered. Only files in that
+folder can go out (up to 50 MB, folders inside it included), and if the file changed after the
+draft was shown, nothing is sent. JPG, PNG and MP4 go as pictures and videos, the rest as documents.
+
+If WhatsApp does not confirm a message, the pilot says so and never sends that draft again by
+itself: check the chat first.
+
 Turn it off, or keep only the drafts you ask for, under `[assistant]` in `pilot.toml` or in Settings.
 
 ## Commands
@@ -128,6 +143,7 @@ Send them from your own WhatsApp, in any chat. Replies come to your own chat.
 | `/digest [project\|unassigned] [24h\|3d]` | what happened, chats that need you first |
 | `/ai off <chat>`, `/ai on <chat>`, `/ai` | keep AI out of a chat, let it back in, list them (owner only). Off means no summaries, digest, drafts or agents, even on demand; messages are still stored. Same switch in the chat's page: "Turn AI off" |
 | `/draft <chat>: <instruction>` | draft a reply to approve; in a chat: `/draft <instruction>` |
+| `/requests`, `/requests all`, `/requests <doing\|done\|drop\|open> <number>` | what people asked you for; with the closed ones; change one (owner only, also `/pedidos`) |
 | `/tag <chat> <project\|none>` | set a chat's project; in a chat: `/tag <project>` |
 | `/ask <project> <question>` | read-only agent answer; in a chat the answer is also saved as a draft |
 | `/ask #<job> <question>` | follow up on an answer |
@@ -240,7 +256,7 @@ a variable holding a token and open the UI once with `/?token=<token>`; it then 
 cookie. The UI rejects requests with a foreign
 `Host` header (DNS rebinding) and POSTs without its own header (CSRF).
 
-**Settings** edits projects, senders, agents and the `[llm]`, `[triage]`, `[assistant]` and `[jobs]`
+**Settings** edits projects, senders, agents and the `[llm]`, `[triage]`, `[assistant]`, `[requests]` and `[jobs]`
 sections, saving to `pilot.toml` with comments kept. A change is validated before it is
 written. `[pilot]` and agent `command` lines can only be changed in the file.
 

@@ -273,9 +273,106 @@ function aiPanel(data) {
           ),
         ]
       : h("p", { class: "muted" }, "Not summarized yet. Use Re-triage to summarize now."),
+    chatRequests(data),
     recapBox(c.jid),
     askBox(data),
   ];
+}
+
+// ---- requests --------------------------------------------------------------------------
+
+const REQUEST_ACTIONS = {
+  open: [["doing", "Start"], ["delivered", "Delivered"], ["dropped", "Drop"]],
+  doing: [["delivered", "Delivered"], ["open", "Not started"], ["dropped", "Drop"]],
+  delivered: [["open", "Reopen"]],
+  dropped: [["open", "Reopen"]],
+};
+
+async function requestCall(path, body) {
+  try {
+    await api(path, body);
+    if (state.route.view === "requests") await renderRequests();
+    else await loadChat(state.route.jid, { keepScroll: true });
+    return true;
+  } catch (e) {
+    alert(e.message);
+    return false;
+  }
+}
+
+function requestRow(r, showChat) {
+  const edit = async () => {
+    const text = prompt("Request", r.text);
+    if (text === null) return;
+    const due = prompt("Due date (YYYY-MM-DD), empty for none", r.due || "");
+    if (due !== null) await requestCall("/api/request/update", { id: r.id, text, due: due.trim() });
+  };
+  return h(
+    "li",
+    { class: "request" + (r.open ? "" : " closed") },
+    h(
+      "div",
+      {},
+      h("span", { class: "muted small" }, `#${r.id} `),
+      r.text,
+      " ",
+      h("span", { class: `badge request-${r.status}` }, r.label),
+      r.due && r.open ? h("span", { class: "small " + (r.late ? "late" : "muted") }, ` due ${r.due}${r.late ? " · late" : ""}`) : null,
+    ),
+    h(
+      "div",
+      { class: "request-actions small" },
+      showChat ? h("a", { href: chatHref(r.jid) }, r.name || r.jid) : null,
+      h("span", { class: "muted" }, r.closed_at ? `closed ${fmtTime(r.closed_at)}` : `since ${fmtTime(r.created_at)}`),
+      REQUEST_ACTIONS[r.status].map(([status, label]) =>
+        h("button", { class: "link small", onclick: () => requestCall("/api/request/update", { id: r.id, status }) }, label),
+      ),
+      h("button", { class: "link small", onclick: edit }, "Edit"),
+    ),
+  );
+}
+
+function chatRequests(data) {
+  const add = async () => {
+    const text = prompt(`What did ${chatName(data.chat)} ask for?`);
+    if (text) await requestCall("/api/request/add", { jid: data.chat.jid, text });
+  };
+  return [
+    h("h3", {}, "Requests ", h("button", { class: "link small", onclick: add }, "+ Add")),
+    data.requests.length
+      ? h("ul", { class: "requests" }, data.requests.map((r) => requestRow(r, false)))
+      : h("p", { class: "muted small" }, "No open requests."),
+  ];
+}
+
+async function renderRequests() {
+  const main = document.getElementById("main");
+  try {
+    const d = await api("/api/requests");
+    const section = (title, rows) =>
+      rows.length ? [h("h3", {}, `${title} (${rows.length})`), h("ul", { class: "requests" }, rows.map((r) => requestRow(r, true)))] : null;
+    const by = (status) => d.requests.filter((r) => r.status === status);
+    const late = d.requests.filter((r) => r.late).length;
+    main.replaceChildren(
+      h(
+        "div",
+        { class: "page" },
+        h("h2", {}, "Requests"),
+        h(
+          "p",
+          { class: "muted" },
+          "What people asked you for, found in the conversations. Correct it here, or tell the pilot on WhatsApp.",
+          late ? h("span", { class: "late" }, ` ${late} late.`) : null,
+        ),
+        d.requests.length ? null : h("p", { class: "muted" }, "Nothing yet. Requests show up as conversations are summarized."),
+        section("In progress", by("doing")),
+        section("To do", by("open")),
+        section("Closed in the last 30 days", d.requests.filter((r) => !r.open)),
+      ),
+    );
+  } catch (e) {
+    main.replaceChildren(h("p", { class: "error pad" }, e.message));
+  }
 }
 
 function messageEl(m) {
@@ -780,6 +877,8 @@ function composer(data) {
         `AI draft · ${fmtTime(d.created_at)}`,
         d.instruction ? ` · “${d.instruction}”` : "",
         state.compose.dirty ? " · edited" : "",
+        d.request_id ? ` · delivers request #${d.request_id}` : "",
+        d.file ? h("div", { class: "draft-file" }, `📎 ${d.file.name} (${d.file.size})`) : null,
       )
     : null;
 
@@ -797,9 +896,10 @@ function composer(data) {
 
 async function sendReply(c, draft, area, btn, status) {
   const text = area.value.trim();
-  if (!text) return;
+  const file = draft && draft.file;
+  if (!text && !file) return;
   // The click is the approval; the dialog guards against a stray click.
-  if (!confirm(`Send this message to ${chatName(c)}?\n\n${text}`)) return;
+  if (!confirm(`Send this message to ${chatName(c)}?\n\n${file ? `📎 ${file.name}\n\n` : ""}${text}`)) return;
   btn.disabled = true;
   status.textContent = "Sending…";
   try {
@@ -1070,6 +1170,10 @@ async function renderSettings() {
           checkbox("enabled", s.assistant.enabled, "Answer what I write in my own chat, and send a draft when I reply ok"),
           checkbox("offer_drafts", s.assistant.offer_drafts, "Also show there the drafts the pilot writes by itself"),
         ])),
+        h("h3", {}, "Requests"),
+        card(s.requests.enabled ? "On" : "Off", `files from ${s.requests.files_dir}`, sectionForm("requests", [
+          checkbox("enabled", s.requests.enabled, "Find what people ask me for in the conversations, and notice when it was delivered"),
+        ])),
         h("h3", {}, "Agent jobs"),
         card(`${s.jobs.max_concurrent} at a time`, `ask ${s.jobs.ask_timeout_secs}s · fix ${s.jobs.fix_timeout_secs}s`, sectionForm("jobs", [
           field("Jobs at the same time", numberInput("max_concurrent", s.jobs.max_concurrent, { min: 1, max: 8 })),
@@ -1218,6 +1322,7 @@ function parseRoute() {
   if (hash === "usage") return { view: "usage" };
   if (hash === "audit") return { view: "audit" };
   if (hash === "digest") return { view: "digest" };
+  if (hash === "requests") return { view: "requests" };
   if (hash === "jobs") return { view: "jobs" };
   if (hash.startsWith("job/")) return { view: "job", id: Number(hash.slice(4)) };
   return { view: "inbox" };
@@ -1241,6 +1346,7 @@ function route() {
   else if (state.route.view === "usage") renderUsage();
   else if (state.route.view === "audit") renderAudit();
   else if (state.route.view === "digest") renderDigest();
+  else if (state.route.view === "requests") renderRequests();
   else if (state.route.view === "jobs") renderJobs();
   else if (state.route.view === "job") renderJob(state.route.id);
   else main.replaceChildren(h("p", { class: "muted pad" }, "Pick a chat."));
@@ -1260,6 +1366,7 @@ function onChanged() {
     if (state.route.view === "usage") renderUsage();
     if (state.route.view === "audit" && !(state.audit && state.audit.entries.length > 100)) renderAudit();
     if (state.route.view === "digest") renderDigest();
+    if (state.route.view === "requests") renderRequests();
     if (state.route.view === "jobs" || state.route.view === "job") {
       if (composerFocused()) state.refreshAfterBlur = true;
       else if (state.route.view === "jobs") renderJobs();

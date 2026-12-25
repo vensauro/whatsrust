@@ -28,6 +28,10 @@ classify_unassigned = true # triage chats with no project (needed to classify th
 enabled = true             # answers plain messages there; "ok" sends a draft shown there, "no" drops it
 offer_drafts = true        # also show there the drafts it writes by itself (automation 2 and 3)
 
+[requests]                 # what people ask you for (/requests, or the Requests page)
+enabled = true             # find requests in the conversations and notice when they were delivered
+files_dir = "entregas"     # the only folder drafts can take files from (relative to this file)
+
 [llm]                      # any OpenAI-compatible endpoint; Gemini by default
 base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
 api_key_env = "GEMINI_API_KEY" # read from the environment or a .env next to this file / in the cwd

@@ -72,8 +72,12 @@ impl DaemonClient {
 
     /// POST a JSON body and parse the JSON response.
     pub fn post_json(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
+        self.post_json_wait(path, body, Duration::from_secs(60))
+    }
+
+    fn post_json_wait(&self, path: &str, body: &serde_json::Value, wait: Duration) -> Result<serde_json::Value> {
         let body = body.to_string();
-        let mut stream = self.connect(Duration::from_secs(60))?;
+        let mut stream = self.connect(wait)?;
         let head = self.request_head("POST", path, "application/json");
         let head = head.replacen(
             "Connection: close\r\n",
@@ -94,10 +98,22 @@ impl DaemonClient {
     /// Send a text message and wait for WhatsApp to accept it. Returns the message id.
     pub fn send_text(&self, jid: &str, text: &str) -> Result<String> {
         let v = self.post_json("/api/send?sync=true", &serde_json::json!({ "jid": jid, "text": text }))?;
-        v.get("id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| anyhow!("daemon accepted the message but returned no id: {v}"))
+        sent_id(&v)
+    }
+
+    /// Send a local file with an optional text under it and wait for WhatsApp to accept it.
+    /// The daemon reads the file itself, so it must run on this computer.
+    pub fn send_file(&self, jid: &str, path: &std::path::Path, caption: &str) -> Result<String> {
+        let mut body = serde_json::json!({ "jid": jid, "path": path });
+        if !caption.is_empty() {
+            body["caption"] = caption.into();
+        }
+        let (kind, mime) = file_kind(path);
+        if let Some(mime) = mime {
+            body["mime"] = mime.into();
+        }
+        // Longer than the daemon's own limit for a file.
+        sent_id(&self.post_json_wait(&format!("/api/{kind}?sync=true"), &body, Duration::from_secs(330))?)
     }
 
     /// Open `/api/events` and call `on_event` for every event until the stream ends,
@@ -137,6 +153,43 @@ impl DaemonClient {
             }
         }
     }
+}
+
+fn sent_id(v: &serde_json::Value) -> Result<String> {
+    v.get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("daemon accepted the message but returned no id: {v}"))
+}
+
+/// How a file is sent (the daemon's route) and its type when the daemon would not know it.
+/// Only what every phone shows inline goes as a picture or video.
+pub fn file_kind(path: &std::path::Path) -> (&'static str, Option<&'static str>) {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => ("image", Some("image/jpeg")),
+        "png" => ("image", Some("image/png")),
+        "mp4" => ("video", Some("video/mp4")),
+        "pdf" => ("doc", Some("application/pdf")),
+        "docx" => ("doc", Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")),
+        "xlsx" => ("doc", Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")),
+        "pptx" => ("doc", Some("application/vnd.openxmlformats-officedocument.presentationml.presentation")),
+        "html" | "htm" => ("doc", Some("text/html")),
+        "md" | "txt" => ("doc", Some("text/plain")),
+        "gif" => ("doc", Some("image/gif")),
+        "mp3" => ("doc", Some("audio/mpeg")),
+        _ => ("doc", None),
+    }
+}
+
+/// Whether a failed send may still have reached WhatsApp: the request went out and no clear
+/// refusal came back.
+pub fn maybe_sent(e: &anyhow::Error) -> bool {
+    let e = format!("{e:#}");
+    e.contains("timed out") && !e.contains("cannot connect")
+        || e.contains("reading response")
+        || e.contains("incomplete HTTP response")
+        || e.contains("returned no id")
 }
 
 fn parse_status_line(line: &str) -> Result<u16> {

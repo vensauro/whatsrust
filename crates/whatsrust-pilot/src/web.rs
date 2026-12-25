@@ -29,6 +29,7 @@ use crate::config::{bare_jid, normalize_jid, Config, ConfigHandle};
 use crate::db::{now_secs, ChatRow, Db, DraftRow, ProjectSource, SummaryRow};
 use crate::http::DaemonClient;
 use crate::jobs::Request as JobRequest;
+use crate::requests;
 use crate::triage::{utc_day, Outcome, Triage};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -416,6 +417,23 @@ impl Web {
                     Err(e) => Response::error(502, format!("{e:#}")),
                 }
             }
+            ("GET", "/api/requests") => Response::ok(requests_json(&self.db(&cfg)?)?),
+            ("POST", "/api/request/add") | ("POST", "/api/request/update") => {
+                let body = json_body(req)?;
+                let mut db = self.db(&cfg)?;
+                let str_of = |k: &str| body.get(k).and_then(Value::as_str);
+                let result = if req.path.ends_with("add") {
+                    let jid = chat_param(&db, str_of("jid"))?;
+                    requests::add(&mut db, &jid, str_of("text").unwrap_or(""), str_of("due"), "ui")
+                } else {
+                    let id = body.get("id").and_then(Value::as_i64).context("missing request id")?;
+                    requests::update(&mut db, id, str_of("status"), str_of("text"), str_of("due"), "ui")
+                };
+                match result {
+                    Ok(r) => Response::ok(json!({ "ok": true, "id": r.id })),
+                    Err(e) => Response::error(400, format!("{e:#}")),
+                }
+            }
             ("POST", "/api/draft/discard") => {
                 let body = json_body(req)?;
                 let id = body.get("id").and_then(Value::as_i64).context("missing draft id")?;
@@ -715,11 +733,40 @@ pub fn chat_json(db: &mut Db, cfg: &Config, jid: &str, before: Option<i64>, limi
         "summary": summary,
         "messages": messages,
         "draft": db.pending_draft(jid)?.as_ref().map(draft_json),
+        "requests": request_rows(db, Some(jid), i64::MAX)?,
         "projects": cfg.projects.iter().map(|p| json!({ "id": p.id, "name": p.name })).collect::<Vec<_>>(),
         "agent": c.project_id.as_deref().and_then(|id| cfg.project(id)).and_then(|p| p.agent.clone()),
         "fix": c.project_id.as_deref().and_then(|id| cfg.project(id)).is_some_and(|p| p.agent.is_some() && p.pr.enabled),
         "jobs": db.jobs(Some(jid), 5)?.iter().map(|j| job_json(db, cfg, j)).collect::<Result<Vec<_>>>()?,
     })))
+}
+
+/// Open requests and those closed in the last 30 days.
+pub fn requests_json(db: &Db) -> Result<Value> {
+    Ok(json!({ "requests": request_rows(db, None, now_secs() - 30 * 86_400)? }))
+}
+
+fn request_rows(db: &Db, jid: Option<&str>, closed_since: i64) -> Result<Vec<Value>> {
+    let today = requests::today(db)?;
+    db.requests(jid, closed_since)?
+        .iter()
+        .map(|r| {
+            Ok(json!({
+                "id": r.id,
+                "jid": r.chat_jid,
+                "name": db.chat(&r.chat_jid)?.map(|c| crate::assist::display_name(&c)),
+                "text": r.text,
+                "due": r.due,
+                "late": requests::is_late(r, &today),
+                "status": r.status,
+                "label": requests::label(&r.status),
+                "open": requests::is_open(&r.status),
+                "source": r.source,
+                "created_at": r.created_at,
+                "closed_at": r.closed_at,
+            }))
+        })
+        .collect()
 }
 
 fn draft_json(d: &DraftRow) -> Value {
@@ -730,6 +777,11 @@ fn draft_json(d: &DraftRow) -> Value {
         "instruction": d.instruction,
         "reply_to": d.reply_to,
         "created_at": d.created_at,
+        "file": d.file_path.as_deref().map(|p| json!({
+            "name": requests::file_name(p),
+            "size": requests::human_size(d.file_size.unwrap_or(0)),
+        })),
+        "request_id": d.request_id,
     })
 }
 
@@ -739,9 +791,6 @@ fn draft_json(d: &DraftRow) -> Value {
 pub fn send_draft(db: &mut Db, cfg: &Config, body: &Value) -> Result<Response> {
     let jid = chat_param(db, body.get("jid").and_then(Value::as_str))?;
     let text = body.get("text").and_then(Value::as_str).map(str::trim).unwrap_or("");
-    if text.is_empty() {
-        return Ok(Response::error(400, "nothing to send"));
-    }
     if text.chars().count() > 4000 {
         return Ok(Response::error(400, "message too long (max 4000 characters)"));
     }
@@ -755,6 +804,13 @@ pub fn send_draft(db: &mut Db, cfg: &Config, body: &Value) -> Result<Response> {
             Some(d) if d.status == "sent" => return Ok(Response::error(409, "this draft was already sent")),
             _ => return Ok(Response::error(409, "the draft is no longer pending; reload the chat")),
         }
+    }
+    let has_file = match draft_id {
+        Some(id) => db.draft(id)?.is_some_and(|d| d.file_path.is_some()),
+        None => false,
+    };
+    if text.is_empty() && !has_file {
+        return Ok(Response::error(400, "nothing to send"));
     }
     let client = DaemonClient::new(&cfg.pilot.whatsrust_url, cfg.whatsrust_token())?;
     Ok(match crate::approvals::send_message(db, cfg, &client, &jid, text, draft_id, "ui") {
@@ -827,6 +883,7 @@ pub fn settings_json(cfg: &Config, handle: &ConfigHandle) -> Value {
             "fix_timeout_secs": cfg.jobs.fix_timeout_secs,
         },
         "assistant": { "enabled": cfg.assistant.enabled, "offer_drafts": cfg.assistant.offer_drafts },
+        "requests": { "enabled": cfg.requests.enabled, "files_dir": cfg.requests.files_dir.display().to_string() },
         "editable": handle.path().is_some(),
         "commands": crate::config::COMMANDS,
         "agent_kinds": crate::config::AGENT_KINDS,

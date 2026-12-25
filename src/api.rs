@@ -345,27 +345,27 @@ async fn handle_request(bridge: &WhatsAppBridge, req: &HttpRequest, is_loopback:
         ("POST", "/api/unreact") => handle_unreact(bridge, &req.body).await,
         ("POST", "/api/revoke") => handle_revoke(bridge, &req.body).await,
         ("POST", "/api/image") => {
-            handle_media(bridge, &req.body, is_loopback, MediaKind::Image).await
+            handle_media(bridge, req, is_loopback, MediaKind::Image).await
         }
         ("POST", "/api/video") => {
-            handle_media(bridge, &req.body, is_loopback, MediaKind::Video).await
+            handle_media(bridge, req, is_loopback, MediaKind::Video).await
         }
         ("POST", "/api/audio") => {
-            handle_media(bridge, &req.body, is_loopback, MediaKind::Audio).await
+            handle_media(bridge, req, is_loopback, MediaKind::Audio).await
         }
-        ("POST", "/api/doc") => handle_media(bridge, &req.body, is_loopback, MediaKind::Doc).await,
+        ("POST", "/api/doc") => handle_media(bridge, req, is_loopback, MediaKind::Doc).await,
         ("POST", "/api/sticker") => {
-            handle_media(bridge, &req.body, is_loopback, MediaKind::Sticker).await
+            handle_media(bridge, req, is_loopback, MediaKind::Sticker).await
         }
         ("POST", "/api/location") => handle_location(bridge, &req.body).await,
         ("POST", "/api/contact") => handle_contact(bridge, &req.body).await,
         ("POST", "/api/forward") => handle_forward(bridge, &req.body).await,
         ("POST", "/api/poll") => handle_poll(bridge, &req.body).await,
         ("POST", "/api/view-once-image") => {
-            handle_media(bridge, &req.body, is_loopback, MediaKind::ViewOnceImage).await
+            handle_media(bridge, req, is_loopback, MediaKind::ViewOnceImage).await
         }
         ("POST", "/api/view-once-video") => {
-            handle_media(bridge, &req.body, is_loopback, MediaKind::ViewOnceVideo).await
+            handle_media(bridge, req, is_loopback, MediaKind::ViewOnceVideo).await
         }
         ("POST", "/api/typing") => {
             handle_jid_action(bridge, &req.body, JidAction::StartTyping).await
@@ -1145,15 +1145,29 @@ enum MediaKind {
     ViewOnceVideo,
 }
 
+/// How long `?sync=true` waits for a file: a large one takes a while to upload.
+const MEDIA_SYNC_WAIT: Duration = Duration::from_secs(300);
+
 async fn handle_media(
     bridge: &WhatsAppBridge,
-    body: &[u8],
+    http: &HttpRequest,
     is_loopback: bool,
     kind: MediaKind,
 ) -> Vec<u8> {
-    let req: MediaReq = match parse_body(body) {
+    let req: MediaReq = match parse_body(&http.body) {
         Ok(r) => r,
         Err(e) => return e,
+    };
+    let sync_kind = if http.query_get("sync") == Some("true") {
+        use crate::outbound::OutboundOpKind;
+        match kind {
+            MediaKind::Image => Some(OutboundOpKind::Image),
+            MediaKind::Video => Some(OutboundOpKind::Video),
+            MediaKind::Doc => Some(OutboundOpKind::Document),
+            _ => return json_err(400, "?sync=true works for image, video and doc only"),
+        }
+    } else {
+        None
     };
 
     // Reject ambiguous requests with both path and base64 data
@@ -1222,6 +1236,23 @@ async fn handle_media(
             "either 'path' (loopback) or 'data' (base64) is required",
         );
     };
+
+    if let Some(op) = sync_kind {
+        let payload = crate::outbound::MediaPayload {
+            mime: mime_str,
+            caption: req.caption.clone(),
+            filename: matches!(kind, MediaKind::Doc).then_some(filename_str),
+            seconds: None,
+            is_voice_note: false,
+        };
+        return match bridge
+            .send_media_with_id(&req.jid, op, data, &payload, MEDIA_SYNC_WAIT)
+            .await
+        {
+            Ok(id) => json_ok_id(&id),
+            Err(e) => bridge_err(e),
+        };
+    }
 
     let result = match kind {
         MediaKind::Image => {
