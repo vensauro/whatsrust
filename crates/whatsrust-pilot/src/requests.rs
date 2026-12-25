@@ -177,18 +177,36 @@ pub fn check_work(db: &Db, cfg: &Config, id: i64, project: Option<&str>) -> Resu
 }
 
 /// "Do #3": an agent finds out what the request takes. It only reads; the result comes to the
-/// owner as steps, a draft for the person who asked, or a `/pr` that waits for an ok. The
+/// owner as a question, a draft for the person who asked, or a `/pr` or plan that waits for an ok.
+/// Asked again, the same agent conversation goes on with the owner's new words. The
 /// question is made of the stored request and the owner's own words, nothing written by a model
 /// now. Returns what to tell the owner.
 pub fn work(db: &mut Db, cfg: &Config, id: i64, project: Option<&str>, owner_words: &str) -> Result<String> {
     let (r, project) = check_work(db, cfg, id, project)?;
     let name = db.chat(&r.chat_jid)?.map_or_else(|| r.chat_jid.clone(), |c| display_name(&c));
     let due = r.due.as_deref().map(|d| format!(" (due {d})")).unwrap_or_default();
-    let question = format!(
-        "Work on this request, which came from the WhatsApp chat {name}: {}{due}\nThe owner's words about it now: {}",
+    let last = db.last_request_job(id)?;
+    let agent = cfg.project(&project).and_then(|p| p.agent.as_deref());
+    // After a failed job start afresh: its agent conversation may be the problem.
+    let parent = last
+        .as_ref()
+        .filter(|j| matches!(j.kind.as_str(), "ask" | "run") && j.status == "done")
+        .filter(|j| j.project_id == project && Some(j.agent_id.as_str()) == agent)
+        .map(|j| j.id);
+    let mut question = format!(
+        "{} this request, which came from the WhatsApp chat {name}: {}{due}\nThe owner's words about it now: {}",
+        if parent.is_some() { "Go on with" } else { "Work on" },
         r.text,
         clip(owner_words.trim(), 2000)
     );
+    if let Some(j) = last.filter(|j| j.kind == "run" && j.status != "done") {
+        question.push_str(&format!(
+            "\nAn agent already tried to carry out a plan for it (job #{}) and did not finish. Check what it changed \
+             before you plan again. Its report: {}",
+            j.id,
+            clip(&[j.error.as_deref(), j.notes.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" "), 1000)
+        ));
+    }
     let me = cfg.self_chat();
     let req = Request {
         project: Some(&project),
@@ -197,7 +215,7 @@ pub fn work(db: &mut Db, cfg: &Config, id: i64, project: Option<&str>, owner_wor
         // Not the owner's: the request comes from the contact's messages.
         requested_by: "request",
         notify_jid: Some(&me),
-        parent: None,
+        parent,
     };
     let job = enqueue_request(db, cfg, &req, id)?;
     if r.status == "open" {
@@ -205,8 +223,9 @@ pub fn work(db: &mut Db, cfg: &Config, id: i64, project: Option<&str>, owner_wor
     }
     let title = cfg.project(&project).map_or(project.as_str(), |p| p.name.as_str());
     Ok(format!(
-        "▶️ Job #{job}: the {title} agent is looking into *#{id}* {}\nIt only reads. If it needs a code change, I ask \
-         you first. /cancel {job} to stop.",
+        "▶️ Job #{job}: the {title} agent is {} *#{id}* {}\nFor now it only reads. Before anything changes, I show you \
+         and ask. /cancel {job} to stop.",
+        if parent.is_some() { "going on with" } else { "looking into" },
         r.text
     ))
 }

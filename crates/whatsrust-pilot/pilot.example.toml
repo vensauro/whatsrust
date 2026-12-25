@@ -95,6 +95,9 @@ allow = ["resume", "digest", "draft", "ask", "pr", "tag", "jobs", "cancel"]
 # [[agents]]
 # id = "claude"
 # kind = "claude"     # claude | codex | agy | generic
+# permissions = "auto"  # what it may do in your own jobs and in [[trusted]] chats (others: always read):
+#                       # "read" (default) only reads files; "auto" lets the CLI's own auto mode decide which
+#                       # commands are safe, and allows plans after your "ok"; "full" turns every check off
 # model = "opus"      # optional
 # timeout_secs = 1800
 # api_key_env = "ANTHROPIC_API_KEY"   # optional: use an API key instead of the CLI's login
@@ -104,12 +107,10 @@ allow = ["resume", "digest", "draft", "ask", "pr", "tag", "jobs", "cancel"]
 # kind = "codex"
 #
 # [[agents]]
-# id = "agy"          # Antigravity: headless it cannot run shell commands, so /ask often
-# kind = "agy"        # stops early, and /pr can only edit files. Prefer claude or codex.
+# id = "agy"          # Antigravity: with "read" it cannot run shell commands and often stops early.
+# kind = "agy"        # Its auto mode needs a WSL project or Windows 11 24H2.
 # model = "gemini-3.5-flash"
-# full_access = true  # opt-in: /ask without permission checks (agy/claude --dangerously-skip-permissions,
-#                     # codex --dangerously-bypass-approvals-and-sandbox) so it can run commands.
-#                     # Only for your own jobs and [[trusted]] chats. Runs as you, with your logins.
+# permissions = "auto"
 
 # [jobs]
 # worktree_dir = "C:/pilot-jobs"   # default: <temp>/whatsrust-pilot-jobs; must be outside every project

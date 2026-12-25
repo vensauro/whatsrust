@@ -944,15 +944,23 @@ impl Db {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// The newest job on client request `request_id`.
+    pub fn last_request_job(&self, request_id: i64) -> Result<Option<JobRow>> {
+        let sql = format!("SELECT {JOB_COLUMNS} FROM jobs WHERE request_id = ?1 ORDER BY id DESC LIMIT 1");
+        Ok(self.conn.query_row(&sql, params![request_id], job_row).optional()?)
+    }
+
     /// Claim the oldest queued job: it becomes `running`. A job that writes (`fix`,
-    /// `do`) waits while another of its kind runs on the same project or folder.
+    /// `do`, `run`) waits while another of its kind runs on the same project or folder, and a
+    /// follow-up while another job of its conversation runs: they share the checkout.
     pub fn claim_next_job(&mut self) -> Result<Option<JobRow>> {
         let tx = self.conn.transaction()?;
         let id: Option<i64> = tx
             .query_row(
                 "SELECT id FROM jobs q WHERE status = 'queued'
-                   AND NOT (kind IN ('fix', 'do') AND EXISTS (SELECT 1 FROM jobs r WHERE r.status = 'running'
+                   AND NOT (kind IN ('fix', 'do', 'run') AND EXISTS (SELECT 1 FROM jobs r WHERE r.status = 'running'
                             AND r.kind = q.kind AND r.project_id = q.project_id))
+                   AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.status = 'running' AND r.thread_id = q.thread_id)
                  ORDER BY id LIMIT 1",
                 [],
                 |r| r.get(0),
@@ -1879,6 +1887,12 @@ pub struct JobOutcome {
     pub test_status: Option<String>,
     /// Code change a request needs, to be offered as a `/pr`. Not stored here.
     pub change: Option<String>,
+    /// What an agent would do in the real system, to be offered to the owner. Not stored here.
+    pub plan: Option<String>,
+    /// What the agent needs the owner to decide. Not stored here.
+    pub question: Option<String>,
+    /// For the person who asked, once it is done: becomes a draft. Not stored here.
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

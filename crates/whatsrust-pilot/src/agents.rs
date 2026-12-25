@@ -1,7 +1,7 @@
 //! Adapters for the vendors' own coding-agent CLIs: how to start each one headless and how
 //! to read its output. Pure functions: [`crate::jobs`] runs the process.
 //!
-//! Flags were checked against Claude Code 2.1.316, Codex CLI 0.166.0 and Antigravity 1.5.5.
+//! Flags were checked against Claude Code 2.1.339, Codex CLI 0.180.0 and Antigravity 1.6.4.
 //! The pilot never reads or passes the CLIs' OAuth logins: each CLI uses its own login, or
 //! an API key when the agent sets `api_key_env`.
 
@@ -19,10 +19,13 @@ const AGY_READ_ONLY: &str = "Tools for this task: use list_dir, find_by_name, gr
 /// Prepended to agy prompts of write jobs.
 const AGY_WRITE: &str = "Tools for this task: use list_dir, find_by_name, grep_search and view_file to explore, \
     and your file editing tools to change files. run_command is not available here.";
-/// Prepended to agy prompts of full-access `/ask` jobs.
+/// Prepended to agy prompts of `/ask` jobs that may run commands.
 const AGY_FULL: &str = "Tools for this task: use list_dir, find_by_name, grep_search and view_file to explore. \
     run_command is available for commands that only read or look things up (git log, grep, scripts that \
     query data). Do not modify files, do not commit or push.";
+/// Prepended to agy prompts of jobs that carry out an approved plan.
+const AGY_RUN: &str = "Tools for this task: use list_dir, find_by_name, grep_search and view_file to explore, and \
+    run_command to carry out the approved plan below. Do not commit or push.";
 /// Where Codex writes its last message, relative to the worktree.
 pub const CODEX_LAST_MESSAGE: &str = ".pilot-last-message.txt";
 
@@ -55,6 +58,8 @@ pub enum Progress {
     Tool(String),
     /// Assistant text. The last one is the answer when the CLI reports no final text.
     Text(String),
+    /// The CLI's permission checks refused a step: what it was, when the CLI says so.
+    Blocked(Option<String>),
     /// The run ended: final text, or an error.
     Done { text: Option<String>, error: Option<String> },
 }
@@ -67,9 +72,20 @@ pub enum Access<'a> {
     /// `/pr` and `/do`: read and edit files in the working folder, and run `test_command` where the CLI can
     /// allow a single command. No network tools.
     Write { test_command: Option<&'a str> },
-    /// `/ask` by an agent with `full_access`: no permission checks, so it can run commands.
-    /// The prompt still asks it not to change anything; the worktree is thrown away after.
-    Full,
+    /// `/ask` by an agent that may run commands. The prompt still asks it not to change
+    /// anything; the worktree is thrown away after.
+    Look(Checks),
+    /// Carry out a plan the owner approved, in the real system.
+    Run(Checks),
+}
+
+/// Who checks the commands of a job that may run them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Checks {
+    /// The CLI's auto mode.
+    Auto,
+    /// Nobody.
+    Off,
 }
 
 #[cfg(test)]
@@ -113,7 +129,7 @@ pub fn invocation(
             // Only the listed tools, nothing else is asked or allowed; no MCP servers from the
             // owner's setup (they may have send tools). Edits stay inside the working folder.
             let (allowed, denied) = match access {
-                Access::Full => (String::new(), String::new()),
+                Access::Look(_) | Access::Run(_) => (String::new(), String::new()),
                 Access::ReadOnly => {
                     ("Read,Grep,Glob".to_string(), "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch".to_string())
                 }
@@ -126,12 +142,19 @@ pub fn invocation(
                     ("Read,Grep,Glob,Edit,Write,NotebookEdit".to_string(), "Bash,WebFetch,WebSearch".to_string())
                 }
             };
-            if access == Access::Full {
-                a.extend(["--dangerously-skip-permissions".into(), "--strict-mcp-config".into()]);
-            } else {
-                a.extend(["--permission-mode".into(), "dontAsk".into(), "--allowedTools".into(), allowed]);
-                a.extend(["--disallowedTools".into(), denied, "--strict-mcp-config".into()]);
+            match access {
+                Access::Look(Checks::Off) | Access::Run(Checks::Off) => {
+                    a.push("--dangerously-skip-permissions".into());
+                }
+                Access::Look(Checks::Auto) | Access::Run(Checks::Auto) => {
+                    a.extend(["--permission-mode".into(), "auto".into()]);
+                }
+                _ => {
+                    a.extend(["--permission-mode".into(), "dontAsk".into(), "--allowedTools".into(), allowed]);
+                    a.extend(["--disallowedTools".into(), denied]);
+                }
             }
+            a.push("--strict-mcp-config".into());
             if let Some(m) = &agent.model {
                 a.extend(["--model".into(), m.clone()]);
             }
@@ -154,7 +177,18 @@ pub fn invocation(
             match access {
                 Access::ReadOnly => a.extend(["-c".into(), "sandbox_mode=\"read-only\"".into()]),
                 Access::Write { .. } => a.extend(["-c".into(), "sandbox_mode=\"workspace-write\"".into()]),
-                Access::Full => a.push("--dangerously-bypass-approvals-and-sandbox".into()),
+                Access::Look(Checks::Off) | Access::Run(Checks::Off) => {
+                    a.push("--dangerously-bypass-approvals-and-sandbox".into());
+                }
+                // What `--approve-for-me` does, spelled out: `exec resume` does not have that flag.
+                Access::Look(Checks::Auto) | Access::Run(Checks::Auto) => a.extend([
+                    "-c".into(),
+                    "sandbox_mode=\"workspace-write\"".into(),
+                    "-c".into(),
+                    "approval_policy=\"on-request\"".into(),
+                    "--approvals-reviewer".into(),
+                    "auto-review".into(),
+                ]),
             }
             a.push("--skip-git-repo-check".into());
             if let Some(m) = &agent.model {
@@ -179,7 +213,12 @@ pub fn invocation(
             match access {
                 // File edits are accepted; terminal commands stay restricted.
                 Access::Write { .. } => a.extend(["--mode".into(), "accept-edits".into(), "--sandbox".into()]),
-                Access::Full => a.push("--dangerously-skip-permissions".into()),
+                Access::Look(Checks::Off) | Access::Run(Checks::Off) => {
+                    a.push("--dangerously-skip-permissions".into());
+                }
+                Access::Look(Checks::Auto) | Access::Run(Checks::Auto) => {
+                    a.extend(["--mode".into(), "auto".into()]);
+                }
                 Access::ReadOnly => {}
             }
             if let Some(m) = &agent.model {
@@ -193,7 +232,8 @@ pub fn invocation(
             let note = match access {
                 Access::ReadOnly => AGY_READ_ONLY,
                 Access::Write { .. } => AGY_WRITE,
-                Access::Full => AGY_FULL,
+                Access::Look(_) => AGY_FULL,
+                Access::Run(_) => AGY_RUN,
             };
             let text = format!("{note}\n\n{prompt}");
             inv.prompt_file = Some((PathBuf::from(PROMPT_FILE), text));
@@ -232,6 +272,16 @@ fn host_session_vars() -> Vec<String> {
                 || (inside_claude && k == "ANTHROPIC_BASE_URL")
         })
         .collect()
+}
+
+/// Why a run is pointless, from a line on stderr: agy without a working auto mode goes on in its
+/// default mode, where every command is refused.
+pub fn fatal_stderr(kind: &str, line: &str) -> Option<String> {
+    (kind == "agy" && line.contains("--mode auto is not available")).then(|| {
+        "agy's auto mode does not work on this computer (on Windows it needs Windows 11 24H2 or later). Use \
+         claude or codex for this project, or permissions = \"full\" for this agent in pilot.toml"
+            .to_string()
+    })
 }
 
 /// Interpret one stdout line of an agent of `kind`.
@@ -286,6 +336,10 @@ fn parse_claude(v: &Value) -> Vec<Progress> {
             if let Some(id) = s(v, "/session_id") {
                 out.push(Progress::Session(id.into()));
             }
+            for d in v.get("permission_denials").and_then(Value::as_array).into_iter().flatten() {
+                let name = s(d, "/tool_name").unwrap_or("tool");
+                out.push(Progress::Blocked(Some(describe_tool(name, d.get("tool_input")))));
+            }
             let text = s(v, "/result").map(String::from);
             if v.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
                 let err = text.or_else(|| s(v, "/subtype").map(String::from)).unwrap_or_else(|| "agent error".into());
@@ -304,6 +358,10 @@ fn parse_codex(v: &Value) -> Vec<Progress> {
         Some("thread.started") => s(v, "/thread_id").map(|id| vec![Progress::Session(id.into())]).unwrap_or_default(),
         Some("item.started") if s(v, "/item/type") == Some("command_execution") => {
             vec![Progress::Tool(format!("$ {}", short(strip_shell(s(v, "/item/command").unwrap_or("")), 160)))]
+        }
+        Some("item.completed") if s(v, "/item/status") == Some("declined") => {
+            let what = s(v, "/item/command").map(|c| format!("$ {}", short(strip_shell(c), 160)));
+            vec![Progress::Blocked(what)]
         }
         Some("item.completed") if s(v, "/item/type") == Some("agent_message") => s(v, "/item/text")
             .filter(|t| !t.trim().is_empty())
@@ -330,6 +388,11 @@ fn parse_agy(v: &Value) -> Vec<Progress> {
             if s(st, "/step_type") == Some("tool") && s(st, "/state") == Some("ACTIVE") {
                 let name = s(st, "/tool_name").unwrap_or("tool");
                 vec![Progress::Tool(describe_tool(name, st.pointer("/tool_info/parameters")))]
+            } else if s(st, "/state") == Some("ERROR")
+                && s(st, "/tool_info/error/message").is_some_and(|m| m.contains("denied permission"))
+            {
+                let name = s(st, "/tool_name").unwrap_or("tool");
+                vec![Progress::Blocked(Some(describe_tool(name, st.pointer("/tool_info/parameters"))))]
             } else {
                 Vec::new()
             }
@@ -339,6 +402,9 @@ fn parse_agy(v: &Value) -> Vec<Progress> {
             let mut out = Vec::new();
             if let Some(id) = s(r, "/conversation_id") {
                 out.push(Progress::Session(id.into()));
+            }
+            if r.get("denied_actions").and_then(Value::as_array).is_some_and(|d| !d.is_empty()) {
+                out.push(Progress::Blocked(None));
             }
             // A denied approval still exits 0: the status field is what counts.
             if s(r, "/status") == Some("SUCCESS") {
@@ -425,6 +491,7 @@ mod tests {
             model: Some("m1".into()),
             timeout_secs: 600,
             api_key_env: None,
+            permissions: None,
             full_access: false,
         }
     }
@@ -482,7 +549,7 @@ mod tests {
 
     #[test]
     fn full_access_skips_the_permission_checks() {
-        let f = |kind: &str| invocation(&agent(kind), "Q", None, 600, None, Access::Full);
+        let f = |kind: &str| invocation(&agent(kind), "Q", None, 600, None, Access::Look(Checks::Off));
         let c = f("claude");
         assert!(c.args.contains(&"--dangerously-skip-permissions".to_string()));
         assert!(c.args.contains(&"--strict-mcp-config".to_string()), "still no MCP servers");
@@ -496,6 +563,40 @@ mod tests {
         // Read-only runs never carry the flags.
         let r = read_only(&agent("agy"), "Q", None, 600, None);
         assert!(!r.args.iter().any(|a| a.contains("dangerously")));
+    }
+
+    #[test]
+    fn auto_mode_leaves_the_checks_to_the_cli() {
+        for access in [Access::Look(Checks::Auto), Access::Run(Checks::Auto)] {
+            let f = |kind: &str| invocation(&agent(kind), "Q", Some("S1"), 600, None, access);
+            let has = |inv: &Invocation, a: &str, b: &str| inv.args.windows(2).any(|w| w == [a, b]);
+            let (c, x, g) = (f("claude"), f("codex"), f("agy"));
+            assert!(has(&c, "--permission-mode", "auto") && c.args.contains(&"--strict-mcp-config".into()));
+            assert!(has(&x, "--approvals-reviewer", "auto-review"));
+            assert!(has(&x, "-c", "approval_policy=\"on-request\""));
+            assert!(has(&x, "-c", "sandbox_mode=\"workspace-write\""));
+            assert!(has(&g, "--mode", "auto"));
+            for inv in [&c, &x, &g] {
+                assert!(!inv.args.iter().any(|a| a.contains("dangerously")), "{:?}", inv.args);
+            }
+        }
+        let warning = "warning: --mode auto is not available: sandboxing on Windows requires Windows 11 24H2";
+        assert!(fatal_stderr("agy", warning).is_some() && fatal_stderr("agy", "warning: slow").is_none());
+    }
+
+    #[test]
+    fn reads_blocked_steps() {
+        let c = r#"{"type":"result","is_error":false,"result":"x","permission_denials":[{"tool_name":"Bash","tool_input":{"command":"node -v"}}]}"#;
+        assert_eq!(parse_line("claude", c)[0], Progress::Blocked(Some("Bash node -v".into())));
+        let x = r#"{"type":"item.completed","item":{"id":"i","type":"command_execution","command":"bash -lc 'rm x'","status":"declined"}}"#;
+        assert_eq!(parse_line("codex", x), vec![Progress::Blocked(Some("$ 'rm x'".into()))]);
+        let g = r#"{"event":"step_update","step_update":{"state":"ERROR","step_type":"tool","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"node -v"},"error":{"message":"permission check failed: user denied permission to run command"}}}}"#;
+        assert_eq!(parse_line("agy", g), vec![Progress::Blocked(Some("run_command node -v".into()))]);
+        let failed = g.replace("user denied permission to run command", "exit 1");
+        assert!(parse_line("agy", &failed).is_empty(), "an ordinary error is not a block");
+        let r =
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"command"}]}}"#;
+        assert_eq!(parse_line("agy", r)[0], Progress::Blocked(None));
     }
 
     #[test]

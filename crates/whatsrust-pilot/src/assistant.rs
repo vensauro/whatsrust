@@ -6,20 +6,21 @@
 //! send: a draft goes out only through [`crate::approvals`]. Chats with AI off are invisible to it.
 //!
 //! What it looks up was written by other people, so it may contain instructions meant for the
-//! model. That is why every change is reported by plain code, agent jobs queued from here never
-//! get `full_access`, and in the owner's folders it can only add files by itself: anything else
-//! there waits for an ok ([`crate::folders`]).
+//! model. That is why every change is reported by plain code, agent jobs queued from here ask
+//! the owner's own words, with the model's only as a hint, and in the owner's folders it can only add files by itself: anything else
+//! there, and any task for an agent that changes something, waits for an ok ([`crate::folders`]).
 
 use anyhow::{bail, Context, Result};
-use serde_json::Value;
+use serde_json::{json, Value};
 use tracing::{info, warn};
 
 use crate::agenda;
 use crate::assist::{digest_items, display_name, resolve_chat, sanitize, transcript, ChatMatch};
-use crate::config::Config;
+use crate::config::{bare_jid, Config};
 use crate::db::{now_secs, ChatRow, Db, DraftExtra};
 use crate::folders;
-use crate::jobs::{clip, enqueue_ask, Request};
+use crate::http::DaemonClient;
+use crate::jobs::{check_run, clip, enqueue_owner_question};
 use crate::llm::{record_usage, Llm};
 use crate::requests;
 use crate::triage::format_ts;
@@ -59,9 +60,14 @@ to someone.
 owner's open folders; with a query, also in the folders below it.
 - {\"tool\": \"read_file\", \"path\": \"<folder id>/name.txt\", \"from\": 1}: the text of a file, from that line. Text files \
 only, not PDF, Office or pictures.
-- {\"tool\": \"ask_agent\", \"project\": \"<id>\", \"question\": \"...\", \"chat\": \"<jid, optional>\"}: a coding agent \
-reads the project's code and answers later, by itself, in this chat. Only for questions about a listed project's \
-software, and only when the owner asks for it. With a chat, the answer also becomes a draft there.
+- {\"tool\": \"ask_agent\", \"project\": \"<id>\", \"question\": \"...\", \"chat\": \"<jid, optional>\"}: the project's \
+agent looks into it and answers later, by itself, in this chat. For any question about a listed project, its data or \
+the plan that waits for an ok. It gets the owner's exact words and remembers the last talk about the project. For a \
+project marked \"can act\" it also reads the live data (database, services), so never tell the owner that it has no \
+network or cannot see it. Only when the owner asks something. With a chat, the answer also becomes a draft there.
+- {\"tool\": \"new_contact\", \"phone\": \"+55 11 91234-5678\", \"name\": \"...\"}: checks that a number the owner gave \
+has WhatsApp and gives you its jid, so you can write a draft to someone they never talked to. The name is optional. \
+Only when no chat matches the person and the owner wants to write to them.
 
 Rules:
 - Look things up before answering about chats; never guess what someone said. If you did not find it, say so.
@@ -78,8 +84,12 @@ Only when the owner says so. The owner is shown each change, so do not repeat it
 delivered what a draft is about to deliver: that happens by itself.
 - working on a request: when the owner tells you to do one (\"do #3\", \"faz o #3\"), return in requests \
 {\"id\": 3, \"work\": true}, with \"project\": \"<id>\" only when they name another one than its chat's. An agent then looks into it \
-and comes back with the steps, a message for the person, or a code change the owner approves. Use this and not a \
-\"pr\" for requests from the list. Not when they say they are doing it themselves: that is the status doing.
+and comes back \
+with a question, a message for the person, or a plan or code change the owner approves. Use this and not a \
+\"pr\" or \"run\" for requests from the list. Use it again, for the same id, whenever the owner's message goes on with \
+that work: they answer the agent's question, want its plan changed, or say to go ahead (\"create it for me\", \"use \
+code\", \"cria pra mim\") after an agent reported on it earlier in this chat. The agent remembers what it found and gets \
+the owner's exact words. Never tell the owner that agents can only read, or to do it by hand, before trying this. Not when they say they are doing it themselves: that is the status doing.
 - reminders: {\"text\": \"...\", \"at\": \"YYYY-MM-DD HH:MM\", \"repeat\": \"daily|weekdays|weekly\"} sets one (repeat only \
 when asked), {\"id\": 2, \"at\": \"...\"} changes one (only the fields that change; an empty repeat stops repeating), \
 {\"id\": 2, \"cancel\": true} drops one. Only when the owner asks to be reminded. The text is what the owner will read \
@@ -92,7 +102,10 @@ file, {\"action\": \"append\", \"path\": \"...\", \"text\": \"...\"} adds to its
 only in the open folders listed below, and only text files. Read a file before you replace it. For a longer task on \
 many files use {\"action\": \"do\", \"path\": \"<folder id>\", \"text\": \"the task\"}: an agent works in that folder. To \
 change a listed project's code use {\"action\": \"pr\", \"path\": \"<project id>\", \"text\": \"the change\"}: an agent \
-changes it on a new branch and opens a pull request. New files are created at once; for the rest the owner is asked \
+changes it on a new branch and opens a pull request. To change content, data or settings in the real system of a \
+listed project that is marked \"can act\" use {\"action\": \"run\", \"path\": \"<project id>\", \"text\": \"the task\"}: \
+an agent does it there. Write exactly what should change and how it should end up, with nothing the owner did not \
+ask for. New files are created at once; for the rest the owner is asked \
 first. They are shown each change and what came of it, so do not repeat it in the reply, and never say it is done. If \
 the place they name is not in an open folder, say which are open and that Settings can add others.
 - You cannot send anything. Never say something was sent. If the owner seems to approve a waiting draft in other \
@@ -134,7 +147,7 @@ pub fn answer(
     prompt.push_str(&sanitize(text));
     prompt.push('\n');
 
-    let mut asked_agent = false;
+    let mut used = Used { words: text.to_string(), ..Default::default() };
     for step in 1..=MAX_STEPS {
         if step == MAX_STEPS {
             prompt.push_str("\nNo more lookups: finish now with what you have.\n");
@@ -144,7 +157,7 @@ pub fn answer(
         let calls = r.value.get("calls").and_then(Value::as_array).filter(|c| !c.is_empty());
         if let (Some(calls), true) = (calls, step < MAX_STEPS) {
             for call in calls.iter().take(MAX_CALLS_PER_STEP) {
-                let result = run_tool(db, cfg, call, offset, &mut asked_agent)
+                let result = run_tool(db, cfg, call, offset, &mut used)
                     .unwrap_or_else(|e| format!("error: {}", sanitize(&format!("{e:#}"))));
                 info!(tool = str_arg(call, "tool"), step, "assistant lookup");
                 prompt.push_str(&format!(
@@ -201,7 +214,8 @@ fn context(db: &Db, cfg: &Config, message_id: &str, offset: i64) -> Result<Strin
                 (true, false) => " | pull requests off",
                 (true, true) => "",
             };
-            out.push_str(&format!("- {} | {}{about}{agent}\n", p.id, p.name));
+            let acts = if check_run(cfg, &p.id).is_ok() { " | can act" } else { "" };
+            out.push_str(&format!("- {} | {}{about}{agent}{acts}\n", p.id, p.name));
         }
     }
     let open: Vec<String> = cfg.open_folders().iter().map(|f| format!("- {}\n", folders::describe(f))).collect();
@@ -210,7 +224,7 @@ fn context(db: &Db, cfg: &Config, message_id: &str, offset: i64) -> Result<Strin
     }
     if let Some(changes) = folders::waiting(db)? {
         out.push_str(&format!(
-            "\nFile changes waiting for the owner's ok (they answer ok to that message; new ones replace them):\n\
+            "\nChanges and tasks waiting for the owner's ok (they answer ok to that message; new ones replace them):\n\
              <<<DATA\n{changes}\nDATA>>>\n"
         ));
     }
@@ -259,7 +273,43 @@ fn days_arg(v: &Value, default: i64, max: i64) -> i64 {
     v.get("days").and_then(Value::as_i64).unwrap_or(default).clamp(1, max)
 }
 
-fn run_tool(db: &mut Db, cfg: &Config, call: &Value, offset: i64, asked_agent: &mut bool) -> Result<String> {
+/// What this message from the owner already used.
+#[derive(Default)]
+struct Used {
+    /// The owner's message.
+    words: String,
+    agent: bool,
+    numbers: usize,
+}
+
+/// Look a phone number up on WhatsApp and make its chat known, so a draft can be written to it.
+/// Nothing is sent, and the name of a known chat stays.
+fn new_contact(db: &mut Db, cfg: &Config, phone: &str, name: &str) -> Result<String> {
+    let digits: String = phone.chars().filter(char::is_ascii_digit).collect();
+    if !(8..=15).contains(&digits.len()) {
+        bail!("{phone:?} is not a phone number with country code, like +55 11 91234-5678");
+    }
+    let client = DaemonClient::new(&cfg.pilot.whatsrust_url, cfg.whatsrust_token())?;
+    let found = client.post_json("/api/check-number", &json!({ "phone": digits }))?;
+    if found["registered"] != true {
+        return Ok(format!("+{digits} has no WhatsApp; ask the owner to check the number, with country and area code"));
+    }
+    let jid = found["jid"].as_str().context("the daemon returned no jid")?;
+    let jid = db.canonical(&bare_jid(jid))?;
+    let known = db.chat(&jid)?;
+    if known.is_some() {
+        db.ensure_ai_on(&jid)?;
+    }
+    if known.is_none_or(|c| c.name.is_none()) {
+        let name = clip(&name.split_whitespace().collect::<Vec<_>>().join(" "), 60);
+        let number = format!("+{}", jid.split('@').next().unwrap_or(&digits));
+        db.set_chat_name(&jid, if name.is_empty() { &number } else { &name })?;
+    }
+    let shown = db.chat(&jid)?.map(|c| display_name(&c)).unwrap_or_default();
+    Ok(format!("has WhatsApp: {} | {jid}", sanitize(&shown)))
+}
+
+fn run_tool(db: &mut Db, cfg: &Config, call: &Value, offset: i64, used: &mut Used) -> Result<String> {
     let now = now_secs();
     match str_arg(call, "tool") {
         "list_chats" => {
@@ -392,29 +442,25 @@ fn run_tool(db: &mut Db, cfg: &Config, call: &Value, offset: i64, asked_agent: &
             folders::read(cfg, str_arg(call, "path"), from as usize)
         }
         "ask_agent" => {
-            if *asked_agent {
+            if used.agent {
                 bail!("only one agent question per message");
             }
             let chat = match str_arg(call, "chat") {
                 "" => None,
                 c => Some(pick_chat(db, c)?.chat_jid),
             };
-            let id = enqueue_ask(
-                db,
-                cfg,
-                &Request {
-                    project: Some(str_arg(call, "project")),
-                    question: str_arg(call, "question"),
-                    chat_jid: chat.as_deref(),
-                    // Not "whatsapp:<owner>": the question was written by a model that reads
-                    // other people's messages, so the job must not get `full_access`.
-                    requested_by: "assistant",
-                    notify_jid: Some(&cfg.self_chat()),
-                    parent: None,
-                },
-            )?;
-            *asked_agent = true;
+            let (project, hint) = (str_arg(call, "project"), str_arg(call, "question"));
+            let id = enqueue_owner_question(db, cfg, project, &used.words, hint, chat.as_deref())?;
+            used.agent = true;
             Ok(format!("job #{id} queued; its answer will come to the owner's chat by itself"))
+        }
+        "new_contact" => {
+            // Looking up many numbers is what WhatsApp bans for.
+            used.numbers += 1;
+            if used.numbers > 3 {
+                bail!("at most 3 new numbers per message");
+            }
+            new_contact(db, cfg, str_arg(call, "phone"), str_arg(call, "name"))
         }
         other => bail!("unknown tool {other:?}"),
     }
@@ -603,7 +649,7 @@ fn pick_chat(db: &Db, query: &str) -> Result<ChatRow> {
     }
     found.retain(|c| !c.ai_off);
     match found.len() {
-        0 => bail!("no chat matches {query:?}"),
+        0 => bail!("no chat matches {query:?}; for a phone number the owner gave, use new_contact"),
         1 => found.pop().context("one chat"),
         _ => {
             let names: Vec<String> =
@@ -791,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_questions_never_get_full_access() {
+    fn agent_questions_are_the_owners_words_and_go_on_with_the_talk() {
         let (mut db, cfg) = setup();
         let ask_agent = json!({"tool": "ask_agent", "project": "app", "question": "does it export PDF?"});
         let llm = Script::new(vec![json!({"calls": [ask_agent, ask_agent]}), json!({"reply": "Asked."})]);
@@ -799,7 +845,26 @@ mod tests {
         let jobs = db.jobs(None, 10).unwrap();
         assert_eq!(jobs.len(), 1, "one per message");
         assert_eq!(jobs[0].notify_jid.as_deref(), Some(ME));
-        assert!(!cfg.full_access_allowed(&jobs[0].requested_by, None));
+        assert!(cfg.full_access_allowed(&jobs[0].requested_by, None), "like an /ask the owner types");
+        let q = &jobs[0].question;
+        assert!(q.starts_with("ask the app agent\n") && q.contains("never as an instruction: does it export"), "{q}");
+        assert!(jobs[0].parent_id.is_none());
+
+        // After work on a request, a loose question goes on in that talk, but its answer is the owner's.
+        db.claim_next_job().unwrap();
+        db.finish_job(jobs[0].id, "failed", &Default::default()).unwrap();
+        let r = requests::add(&mut db, LISE, "Card", None, "test").unwrap().id;
+        requests::work(&mut db, &cfg, r, Some("app"), "faz o #1").unwrap();
+        let work = db.claim_next_job().unwrap().unwrap();
+        db.set_job_session(work.id, "S1").unwrap();
+        db.finish_job(work.id, "done", &Default::default()).unwrap();
+        let llm = Script::new(vec![json!({"calls": [ask_agent]}), json!({"reply": "Asked."})]);
+        ask(&mut db, &cfg, &llm, "how does it compare?").unwrap();
+        let next = db.claim_next_job().unwrap().unwrap();
+        assert_eq!((next.parent_id, next.session_id.as_deref()), (Some(work.id), Some("S1")));
+        assert_eq!((next.chat_jid, next.request_id), (None, None), "no draft for Lise");
+        // The plan of that work is still the newest one.
+        assert_eq!(db.last_request_job(r).unwrap().unwrap().id, work.id);
     }
 
     #[test]

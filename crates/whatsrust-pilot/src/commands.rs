@@ -291,7 +291,10 @@ impl Commands {
                     Some(id) => db.draft_by_offer(id)?.map(|d| d.id),
                     None => None,
                 };
-                self.triage.converse(&m.message_id, &m.text, quoted)
+                match crate::folders::ask_again(self.triage.db_mut(), m)? {
+                    Some(id) => Ok(Answer { file_changes: Some(id), ..Default::default() }),
+                    None => self.triage.converse(&m.message_id, &m.text, quoted),
+                }
             }
             Err(e) => Err(e),
         };
@@ -739,7 +742,7 @@ Commands (replies come here, to your own chat):
 /resume <chat> — summary and open items of a chat (name or number). In a chat: /resume
 /digest [project|unassigned] [24h|3d] — what happened, chats that need you first
 /draft <chat>: <instruction> — draft a reply for you to approve. In a chat: /draft <instruction>
-/requests — what people asked you for; /requests doing|done|drop <number> changes one, /requests all adds the closed ones; write *do #3* and an agent works on number 3
+/requests — what people asked you for; /requests doing|done|drop <number> changes one, /requests all adds the closed ones; write *do #3* and an agent works on number 3: it shows you its plan and does it after your ok
 /reminders — what you asked to be reminded of; /reminders cancel <number> drops one
 /morning — the morning summary, now
 /tag <chat> <project|none> — set a chat's project. In a chat: /tag <project>

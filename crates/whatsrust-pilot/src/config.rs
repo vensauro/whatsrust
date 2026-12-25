@@ -273,6 +273,29 @@ impl Default for PrSettings {
     }
 }
 
+/// What an agent may do in the jobs the owner asked for and in those of `[[trusted]]` chats.
+/// Every other job is read-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Permissions {
+    /// Read files only.
+    Read,
+    /// The CLI's own auto mode decides, command by command, what is safe to run.
+    Auto,
+    /// No permission checks at all.
+    Full,
+}
+
+impl Permissions {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Auto => "auto",
+            Self::Full => "full",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Agent {
@@ -289,12 +312,20 @@ pub struct Agent {
     /// Use an API key from this environment variable instead of the CLI's own login.
     #[serde(default)]
     pub api_key_env: Option<String>,
-    /// Run `/ask` jobs without the CLI's permission checks (agy and claude
-    /// `--dangerously-skip-permissions`, codex `--dangerously-bypass-approvals-and-sandbox`),
-    /// so the agent can run shell commands to look things up. Applies only to jobs the owner
-    /// asked for and to `[[trusted]]` chats; everything else stays read-only. Off by default.
+    /// Lets the agent run commands to look things up and to carry out approved plans; see
+    /// [`Agent::permissions`] for the value in force.
+    #[serde(default)]
+    pub permissions: Option<Permissions>,
+    /// Older way to write `permissions = "full"`; ignored when `permissions` is set.
     #[serde(default)]
     pub full_access: bool,
+}
+
+impl Agent {
+    pub fn permissions(&self) -> Permissions {
+        let old = if self.full_access { Permissions::Full } else { Permissions::Read };
+        self.permissions.unwrap_or(old)
+    }
 }
 
 /// A folder of the owner where the assistant can list, read and create files, and an agent can
@@ -665,6 +696,9 @@ impl Config {
             if a.kind == "generic" && a.command.is_none() {
                 errors.push(format!("agents {:?}: kind \"generic\" needs a command", a.id));
             }
+            if a.kind == "generic" && a.permissions == Some(Permissions::Auto) {
+                errors.push(format!("agents {:?}: kind \"generic\" has no auto mode", a.id));
+            }
         }
 
         let mut folder_ids = HashSet::new();
@@ -926,7 +960,7 @@ impl Config {
         self.trusted.iter().find(|t| same_user(&t.jid, chat_jid))
     }
 
-    /// May a job use an agent's `full_access`? Only when the owner asked (UI or their own
+    /// May a job use an agent's `permissions` beyond reading? Only when the owner asked (UI or their own
     /// WhatsApp) or the pilot queued it for a trusted chat; never for a contact's command.
     pub fn full_access_allowed(&self, requested_by: &str, chat_jid: Option<&str>) -> bool {
         match requested_by {
@@ -1264,7 +1298,14 @@ workdir = \".\"
         let cfg = Config::parse(&ok).unwrap();
         let t = cfg.trusted("5571:3@s.whatsapp.net").unwrap();
         assert!(t.auto_answer && t.notify);
-        assert!(cfg.agents[0].full_access);
+        assert_eq!(cfg.agents[0].permissions(), Permissions::Full, "the older setting still works");
+        let with = |p: &str| Config::parse(&ok.replace("full_access = true", p)).map(|c| c.agents[0].permissions());
+        assert_eq!(with("").unwrap(), Permissions::Read);
+        assert_eq!(with("permissions = \"auto\"").unwrap(), Permissions::Auto);
+        assert_eq!(with("full_access = true\npermissions = \"auto\"").unwrap(), Permissions::Auto);
+        assert!(with("permissions = \"always\"").is_err());
+        let generic = "[[agents]]\nid = \"g\"\nkind = \"generic\"\ncommand = \"x\"\npermissions = \"auto\"";
+        assert!(Config::parse(&format!("{base}\n{generic}")).unwrap_err().to_string().contains("no auto mode"));
         assert_eq!(cfg.projects[0].repos.len(), 2);
 
         assert!(cfg.full_access_allowed("ui", None));

@@ -231,7 +231,7 @@ select, .btn {
 .answer { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; }
 .job-events { list-style: none; padding: 0; margin: 0; font-size: 13px; display: flex; flex-direction: column; gap: 3px; }
 .job-events li { overflow-wrap: anywhere; }
-.job-events .ev-stderr, .job-events .ev-error { color: var(--danger); }
+.job-events .ev-stderr, .job-events .ev-error, .job-events .ev-blocked { color: var(--danger); }
 
 .pr-link { font-weight: 600; }
 

@@ -88,6 +88,10 @@ pub fn offer(db: &mut Db, cfg: &Config, outbox: &dyn Outbox, draft_id: i64) -> R
         .filter(|m| !m.from_me)
         .map(|m| format!("_They wrote:_ {}\n\n", clip(&one_line(&m.prompt_text()), 200)))
         .unwrap_or_default();
+    let first = match d.chat_jid.split_once('@') {
+        Some((number, "s.whatsapp.net")) if recent.is_empty() => format!("_First message to +{number}_\n\n"),
+        _ => String::new(),
+    };
     let file = requests::draft_file(cfg, &d)?
         .map(|f| format!("📎 {} ({})\n\n", f.name, requests::human_size(f.size)))
         .unwrap_or_default();
@@ -98,7 +102,7 @@ pub fn offer(db: &mut Db, cfg: &Config, outbox: &dyn Outbox, draft_id: i64) -> R
     }
     .unwrap_or_default();
     let text = format!(
-        "🤖 Draft #{} for *{name}*\n\n{last}{file}{body}\n\n{delivers}Send it? *ok* or *no*, or tell me what to change.",
+        "🤖 Draft #{} for *{name}*\n\n{first}{last}{file}{body}\n\n{delivers}Send it? *ok* or *no*, or tell me what to change.",
         d.id
     );
     let id = send_bot_message(db, outbox, &cfg.self_chat(), &text, "offer", json!({ "draft_id": d.id }))?;

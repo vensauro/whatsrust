@@ -919,7 +919,7 @@ pub fn settings_json(cfg: &Config, handle: &ConfigHandle) -> Value {
         "senders": cfg.senders.iter().map(|s| json!({ "jid": s.jid, "name": s.name, "allow": s.allow })).collect::<Vec<_>>(),
         "agents": cfg.agents.iter().map(|a| json!({
             "id": a.id, "kind": a.kind, "model": a.model, "timeout_secs": a.timeout_secs,
-            "api_key_env": a.api_key_env, "command": a.command,
+            "api_key_env": a.api_key_env, "command": a.command, "permissions": a.permissions().as_str(),
         })).collect::<Vec<_>>(),
         "jobs": {
             "worktree_dir": cfg.jobs.worktree_dir().display().to_string(),

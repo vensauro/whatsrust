@@ -25,7 +25,7 @@ use crate::assist::sanitize;
 use crate::assistant::fold;
 use crate::commands::{send_bot_message, CommandMsg, Outbox};
 use crate::config::{Config, Folder};
-use crate::db::{now_secs, Db, JobOutcome, JobRow, NewJob};
+use crate::db::{now_secs, Db, FileChangesRow, JobOutcome, JobRow, NewJob};
 use crate::jobs::{clip, parse_answer, supervise, Request};
 use crate::requests::human_size;
 use crate::triage::format_ts;
@@ -36,7 +36,7 @@ const MAX_CHANGES: usize = 10;
 const MAX_LISTED: usize = 100;
 const MAX_VISITED: usize = 20_000;
 /// A bare "ok" only counts for changes shown this recently.
-const OFFER_SECS: i64 = 3600;
+const OFFER_SECS: i64 = 86_400;
 /// Folders not compared after a `/do`: large, and made by tools.
 const SKIPPED: &[&str] = &[".git", "node_modules", "target"];
 /// Files that run when opened: creating one needs an "ok".
@@ -252,7 +252,8 @@ fn modified(meta: &std::fs::Metadata) -> i64 {
 /// One change. `path` and `to` are as shown (`folder-id/sub/name`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Change {
-    /// `folder`, `write`, `append`, `move`, `delete`, `do` (agent in a folder) or `pr`.
+    /// `folder`, `write`, `append`, `move`, `delete`, `do` (agent in a folder), `pr` or `run`
+    /// (agent in a project's real system).
     pub action: String,
     pub path: String,
     #[serde(default)]
@@ -262,6 +263,14 @@ pub struct Change {
     /// Size and date of the file when the change was shown: a different one is not touched.
     #[serde(default)]
     pub seen: Option<(u64, i64)>,
+    /// The job that made this plan. Set by plain code, never by a model.
+    #[serde(default)]
+    pub job: Option<i64>,
+}
+
+/// Whether the change is a task for an agent.
+fn is_task(c: &Change) -> bool {
+    matches!(c.action.as_str(), "do" | "pr" | "run")
 }
 
 fn seen(path: &Path) -> Option<(u64, i64)> {
@@ -276,6 +285,7 @@ pub fn changes_of(cfg: &Config, value: &Value) -> Result<Vec<Change>> {
         if c.text.chars().count() > MAX_TEXT {
             bail!("the text for {} is too long ({MAX_TEXT} characters at most)", c.path);
         }
+        c.job = None;
         match c.action.as_str() {
             "do" => c.path = agent_folder(cfg, &c.path)?.0.id,
             "pr" => {
@@ -284,6 +294,7 @@ pub fn changes_of(cfg: &Config, value: &Value) -> Result<Vec<Change>> {
                     bail!("{}", crate::jobs::pr_is_off(p));
                 }
             }
+            "run" => c.path = crate::jobs::check_run(cfg, &c.path)?.id.clone(),
             "folder" | "write" | "append" | "move" | "delete" => {
                 let place = resolve(cfg, &c.path)?;
                 if place.is_root() && c.action != "folder" {
@@ -309,7 +320,7 @@ pub fn changes_of(cfg: &Config, value: &Value) -> Result<Vec<Change>> {
             }
             other => bail!("unknown file action {other:?}"),
         }
-        if matches!(c.action.as_str(), "do" | "pr") {
+        if is_task(&c) {
             c.seen = None;
             if c.text.trim().is_empty() || c.text.chars().count() > 4000 {
                 bail!("the task must have 1 to 4000 characters");
@@ -354,7 +365,7 @@ fn apply(db: &mut Db, cfg: &Config, changes: &[Change]) -> Result<String> {
 }
 
 fn apply_one(db: &mut Db, cfg: &Config, c: &Change) -> Result<String> {
-    if matches!(c.action.as_str(), "do" | "pr") {
+    if is_task(c) {
         // The owner read this exact task and answered ok, so it is their request.
         let me = cfg.self_chat();
         let req = Request {
@@ -365,7 +376,11 @@ fn apply_one(db: &mut Db, cfg: &Config, c: &Change) -> Result<String> {
             notify_jid: Some(&me),
             parent: None,
         };
-        let id = if c.action == "do" { enqueue(db, cfg, &req)? } else { crate::jobs::enqueue_fix(db, cfg, &req)? };
+        let id = match c.action.as_str() {
+            "do" => enqueue(db, cfg, &req)?,
+            "pr" => crate::jobs::enqueue_fix(db, cfg, &req)?,
+            _ => crate::jobs::enqueue_run(db, cfg, &c.path, &c.text, c.job)?,
+        };
         return Ok(format!("▶️ Job #{id} started on {}. The result comes here. /cancel {id} to stop.", c.path));
     }
     // Checked again: time passed since the model asked.
@@ -443,23 +458,34 @@ fn show(c: &Change, texts: bool) -> String {
         "move" => return format!("➡️ Move *{}*{size} to *{}*", c.path, c.to),
         "delete" => return format!("🗑 Delete *{}*{size}", c.path),
         "do" => format!("🤝 Let an agent work in the folder *{}*, with no branch or pull request:", c.path),
+        "run" => format!("⚡ Let an agent do this in the real *{}*. It takes effect at once:", c.path),
         _ => format!("🌿 Let an agent change the code of *{}* and open a pull request:", c.path),
     };
     if !texts {
         return line.trim_end_matches(':').to_string();
     }
+    // A task is what the owner approves, so it is never cut.
+    let max = if is_task(c) { 4000 } else { 1500 };
     let total = c.text.chars().count();
-    let more = if total > 1500 { format!("\n_(1500 of {total} characters shown)_") } else { String::new() };
-    format!("{line}\n{}{more}", clip(&c.text, 1500))
+    let more = if total > max { format!("\n_({max} of {total} characters shown)_") } else { String::new() };
+    format!("{line}\n{}{more}", clip(&c.text, max))
 }
 
 fn stored(changes: &str) -> Result<Vec<Change>> {
     serde_json::from_str(changes).context("reading the stored changes")
 }
 
-/// Store a code change an agent proposed, to be offered to the owner as a `/pr`.
-pub fn propose_pr(db: &mut Db, project: &str, task: &str) -> Result<i64> {
-    let c = Change { action: "pr".into(), path: project.into(), text: task.into(), to: String::new(), seen: None };
+/// Store what the agent of `job` proposed, to be offered to the owner: a code change (`pr`) or a
+/// plan for the real system (`run`).
+pub fn propose(db: &mut Db, action: &str, project: &str, task: &str, job: i64) -> Result<i64> {
+    let c = Change {
+        action: action.into(),
+        path: project.into(),
+        text: task.into(),
+        to: String::new(),
+        seen: None,
+        job: Some(job),
+    };
     db.insert_file_changes(&serde_json::to_string(&[c])?)
 }
 
@@ -474,7 +500,19 @@ pub fn offer(db: &mut Db, cfg: &Config, outbox: &dyn Outbox, id: i64) -> Result<
     } else {
         String::new()
     };
-    let text = format!("🤖 May I?\n\n{}\n{kept}\n*ok* or *no*, or tell me what to change.", lines.join("\n\n"));
+    let mut text = format!("🤖 May I?\n\n{}\n{kept}\n*ok* or *no*, or tell me what to change.", lines.join("\n\n"));
+    // Shown whole before: name it, and do not repeat it.
+    if let ([c], Some(_)) = (changes.as_slice(), row.offered_at) {
+        if is_task(c) {
+            let start = c.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            text = format!(
+                "🤖 This still waits for your ok:\n\n{}\n_{}_\n\nThe whole of it is in the message above. *ok* or *no*, or \
+                 tell me what to change.",
+                show(c, false),
+                clip(&start, 220).replace(['_', '*'], " ")
+            );
+        }
+    }
     let message = send_bot_message(db, outbox, &cfg.self_chat(), &text, "files", json!({ "changes": id }))?;
     db.mark_file_changes_offered(id, &message)
 }
@@ -484,6 +522,35 @@ pub fn waiting(db: &Db) -> Result<Option<String>> {
     let Some(row) = db.waiting_file_changes(now_secs() - OFFER_SECS)? else { return Ok(None) };
     let lines: Vec<String> = stored(&row.changes)?.iter().map(|c| sanitize(&show(c, true))).collect();
     Ok(Some(lines.join("\n")))
+}
+
+/// The task of `project` that was offered and still waits for the owner's ok.
+pub fn waiting_task(db: &Db, project: &str) -> Result<Option<i64>> {
+    let Some(row) = db.waiting_file_changes(now_secs() - OFFER_SECS)?.filter(|r| r.offered_at.is_some()) else {
+        return Ok(None);
+    };
+    let of_project = stored(&row.changes)?.iter().any(|c| is_task(c) && c.path == project);
+    Ok(of_project.then_some(row.id))
+}
+
+/// What a bare "ok" may be about when other messages came after the offer: asked again, never done.
+pub fn ask_again(db: &Db, m: &CommandMsg) -> Result<Option<i64>> {
+    let ok = m.text.trim().trim_end_matches(['.', '!']).eq_ignore_ascii_case("ok");
+    if !ok || m.reply_to.is_some() || !db.offered_drafts()?.is_empty() {
+        return Ok(None);
+    }
+    let row = db.waiting_file_changes(now_secs() - OFFER_SECS)?;
+    Ok(row.filter(|r| r.offered_at.is_some_and(|t| t <= m.timestamp)).map(|r| r.id))
+}
+
+/// The waiting changes whose earlier offer the owner replied to: `message_id` showed them whole.
+fn by_earlier_offer(db: &Db, message_id: &str) -> Result<Option<FileChangesRow>> {
+    let Some(row) = db.waiting_file_changes(now_secs() - OFFER_SECS)? else { return Ok(None) };
+    let Some((quoted, ..)) = db.message(message_id)? else { return Ok(None) };
+    let text = quoted.text.unwrap_or_default();
+    let changes = stored(&row.changes)?;
+    let whole = text.starts_with("🤖 May I?") && changes.iter().all(|c| text.contains(&show(c, true)));
+    Ok(whole.then_some(row))
 }
 
 /// Act on the owner's verdict when it is about file changes; `None` when it is not. Numbers
@@ -497,7 +564,10 @@ pub fn decide(db: &mut Db, cfg: &Config, m: &CommandMsg, verdict: Verdict) -> Re
     let row = match m.reply_to.as_deref() {
         Some(id) => match db.file_changes_by_offer(id)? {
             Some(row) => row,
-            None => return Ok(None),
+            None => match by_earlier_offer(db, id)? {
+                Some(row) => row,
+                None => return Ok(None),
+            },
         },
         None => {
             let Some(row) = db.waiting_file_changes(now_secs() - OFFER_SECS)? else { return Ok(None) };
@@ -722,6 +792,27 @@ mod tests {
         (Db::open(&cfg.pilot.db).unwrap(), cfg, base)
     }
 
+    #[test]
+    fn a_model_cannot_pretend_that_a_job_made_the_plan() {
+        let (_db, cfg, base) = setup("run");
+        std::fs::create_dir_all(base.join("app")).unwrap();
+        let project = format!(
+            "[pilot]\nowner_jids = [\"{ME}\"]\n[[agents]]\nid = \"g\"\nkind = \"generic\"\ncommand = \"x\"\nfull_access = true\n\
+             [[projects]]\nid = \"app\"\nname = \"App\"\nworkdir = '{}'\nagent = \"g\"\n",
+            base.join("app").display()
+        );
+        let full = Config::parse(&project).unwrap();
+        let task = "y".repeat(3000);
+        let v = json!({ "files": [{ "action": "run", "path": "app", "text": task, "job": 7 }] });
+        let c = changes_of(&full, &v).unwrap().remove(0);
+        assert!(c.job.is_none() && needs_ok(&c));
+        assert!(show(&c, true).contains(&task), "shown whole");
+        assert!(changes_of(&cfg, &v).is_err(), "unknown project");
+        let plain = Config::parse(&project.replace("full_access = true", "")).unwrap();
+        assert!(changes_of(&plain, &v).unwrap_err().to_string().contains("can only read"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     fn msg(id: &str, reply_to: Option<&str>) -> CommandMsg {
         CommandMsg {
             message_id: id.into(),
@@ -839,6 +930,39 @@ mod tests {
         assert!(r.contains("changed since"), "{r}");
         assert!(base.join("docs/a.txt").exists() && base.join("docs/run.bat").exists());
         assert!(ask(&cfg, json!([{ "action": "delete", "path": "docs" }])).is_err(), "never the folder itself");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn a_plan_can_still_be_approved_after_other_messages() {
+        let (mut db, cfg, base) = setup("again");
+        let out = Out(Default::default());
+        let id = propose(&mut db, "do", "docs", "organize the *whole* folder", 1).unwrap();
+        assert_eq!(waiting_task(&db, "docs").unwrap(), None, "not shown yet");
+        offer(&mut db, &cfg, &out, id).unwrap();
+        assert_eq!(waiting_task(&db, "docs").unwrap(), Some(id));
+        assert_eq!(waiting_task(&db, "other").unwrap(), None);
+        db.add_bot_message("CHAT", ME).unwrap();
+
+        // Something else was said: "ok" shows it again and does nothing yet.
+        let mut m = msg("1", None);
+        assert_eq!(decide(&mut db, &cfg, &m, Verdict::Approve(None)).unwrap(), None);
+        m.text = "Ok!".into();
+        assert_eq!(ask_again(&db, &m).unwrap(), Some(id));
+        m.text = "sim".into();
+        assert_eq!(ask_again(&db, &m).unwrap(), None, "may answer another question");
+        assert!(db.jobs(None, 5).unwrap().is_empty());
+        let first = db.file_changes(id).unwrap().unwrap().offer_message_id.unwrap();
+        offer(&mut db, &cfg, &out, id).unwrap();
+        let again = db.file_changes(id).unwrap().unwrap().offer_message_id.unwrap();
+        assert_ne!(first, again);
+        let shown = db.message(&again).unwrap().unwrap().0.text.unwrap();
+        assert!(shown.contains("still waits for your ok") && shown.contains("organize the"), "{shown}");
+
+        // A reply to the first message, the one with the whole plan, still counts.
+        let r = decide(&mut db, &cfg, &msg("2", Some(&first)), Verdict::Reject(None)).unwrap().unwrap();
+        assert!(r.contains("Dropped"), "{r}");
+        assert_eq!(ask_again(&db, &CommandMsg { text: "ok".into(), ..msg("3", None) }).unwrap(), None);
         std::fs::remove_dir_all(&base).ok();
     }
 

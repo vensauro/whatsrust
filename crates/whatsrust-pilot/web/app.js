@@ -491,6 +491,8 @@ function stuck(j) {
 
 function retryButton(j) {
   if (j.status !== "failed" && j.status !== "cancelled") return null;
+  // It may be half done: the agent has to look first, so it is asked again in the chat.
+  if (j.kind === "run") return null;
   return h("button", {
     class: "btn",
     title: "Queue the same request again, with the project's current agent",
@@ -691,7 +693,8 @@ async function renderJob(id) {
       ? h("button", { class: "btn", onclick: async (e) => { e.target.disabled = true; await api("/api/job/cancel", { id: j.id }); renderJob(id); } }, "Cancel")
       : null;
     const fix = j.kind === "fix";
-    const work = fix || j.kind === "do";
+    const run = j.kind === "run";
+    const work = fix || run || j.kind === "do";
     const TESTS = { passed: "passed", failed: "failed (the PR is a draft)", none: "no test command" };
     const pr = j.pr_url
       ? h("p", { class: "pr-link" }, "Pull request: ", prUrls(j.pr_url).map((u) => [prLink(u, u), " "]), h("span", { class: "muted small" }, " · review it on GitHub; the pilot never merges."))
@@ -703,7 +706,7 @@ async function renderJob(id) {
           j.draft_id && j.chat_jid
             ? h("p", { class: "small" }, "Saved as a draft for ", h("a", { href: `#/chat/${encodeURIComponent(j.chat_jid)}` }, j.chat_name || j.chat_jid), " (not sent).")
             : null,
-          j.notes ? [h("h3", {}, "Notes for you"), h("p", { class: "summary muted" }, j.notes)] : null,
+          j.notes ? [h("h3", {}, run && j.status === "done" ? "To undo it" : "Notes for you"), h("p", { class: "summary muted" }, j.notes)] : null,
         ]
       : null;
     const followUp = !active && !work
@@ -734,7 +737,7 @@ async function renderJob(id) {
           ["Created", fmtTime(j.created_at)],
           ["Time", duration(j) || "—"],
         ]),
-        h("h3", {}, work ? "Task" : "Question"),
+        h("h3", {}, run ? "Plan you approved" : work ? "Task" : "Question"),
         h("p", { class: "summary" }, j.question),
         pr,
         answer,
@@ -1149,6 +1152,7 @@ function agentForm(a, s) {
     field("Model", textInput("model", a?.model, { placeholder: "CLI default" })),
     field("Timeout (s)", numberInput("timeout_secs", a?.timeout_secs ?? 1800, { min: 30 })),
     field("API key variable", textInput("api_key_env", a?.api_key_env, { placeholder: "empty: use the CLI's own login" })),
+    a ? h("div", { class: "muted small" }, "Permissions: ", h("code", {}, a.permissions), " (edit in the file: read, auto or full)") : null,
     a?.command ? h("div", { class: "muted small" }, "Command: ", h("code", {}, a.command), " (edit in the file)") : null,
   ]);
 }
@@ -1194,7 +1198,7 @@ async function renderSettings() {
         ro ? null : card("+ Add contact", "", senderForm(null, s)),
         h("h3", {}, "Agents"),
         h("p", { class: "muted small" }, "The vendors' own CLIs, logged in by you. The pilot never reads their logins."),
-        s.agents.map((a) => card(a.id, `${a.kind}${a.model ? " · " + a.model : ""}`, agentForm(a, s))),
+        s.agents.map((a) => card(a.id, `${a.kind}${a.model ? " · " + a.model : ""} · ${a.permissions}`, agentForm(a, s))),
         ro ? null : card("+ Add agent", "", agentForm(null, s)),
         h("h3", {}, "LLM (summaries, tags, drafts)"),
         card(s.llm.model, `key ${s.llm.api_key_env}: ${s.llm.key_found ? "found" : "NOT FOUND"}`, sectionForm("llm", [

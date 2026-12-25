@@ -1012,6 +1012,28 @@ impl WhatsAppBridge {
     // Group management
     // -----------------------------------------------------------------------
 
+    /// The JID of a phone number (digits with country code), or `None` when it has no WhatsApp.
+    /// WhatsApp decides the JID: it can differ from the number as typed (Brazil's extra 9).
+    pub async fn check_number(&self, digits: &str) -> Result<Option<String>> {
+        let client = get_client_handle(&self.client_handle).context("not connected")?;
+        let found = client
+            .contacts()
+            .is_on_whatsapp(&[Jid::pn(digits)])
+            .await?
+            .into_iter()
+            .next()
+            .context("WhatsApp gave no answer for this number")?;
+        if let Some(e) = found.contact_error {
+            anyhow::bail!("WhatsApp could not check this number: {e:?}");
+        }
+        let jid = if found.jid.is_pn() {
+            found.jid
+        } else {
+            found.pn_jid.unwrap_or(found.jid)
+        };
+        Ok(found.is_registered.then(|| jid.to_string()))
+    }
+
     /// Get metadata for a group (subject, participants, admin status).
     pub async fn get_group_info(&self, group_jid: &str) -> Result<GroupInfo> {
         // Check cache first
