@@ -952,7 +952,8 @@ impl Db {
 
     /// Claim the oldest queued job: it becomes `running`. A job that writes (`fix`,
     /// `do`, `run`) waits while another of its kind runs on the same project or folder, and a
-    /// follow-up while another job of its conversation runs: they share the checkout.
+    /// follow-up while another job of its conversation runs: they share the checkout. A follow-up of
+    /// a job that had not finished when it was queued takes over its agent session here.
     pub fn claim_next_job(&mut self) -> Result<Option<JobRow>> {
         let tx = self.conn.transaction()?;
         let id: Option<i64> = tx
@@ -961,13 +962,20 @@ impl Db {
                    AND NOT (kind IN ('fix', 'do', 'run') AND EXISTS (SELECT 1 FROM jobs r WHERE r.status = 'running'
                             AND r.kind = q.kind AND r.project_id = q.project_id))
                    AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.status = 'running' AND r.thread_id = q.thread_id)
+                   AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.status IN ('queued', 'running') AND r.id = q.parent_id)
                  ORDER BY id LIMIT 1",
                 [],
                 |r| r.get(0),
             )
             .optional()?;
         let Some(id) = id else { return Ok(None) };
-        tx.execute("UPDATE jobs SET status = 'running', started_at = ?2 WHERE id = ?1", params![id, now_secs()])?;
+        // Not from a job that failed: its session may be the problem.
+        tx.execute(
+            "UPDATE jobs SET status = 'running', started_at = ?2, session_id = COALESCE(
+                 (SELECT p.session_id FROM jobs p WHERE p.id = jobs.parent_id AND p.status = 'done'), session_id)
+             WHERE id = ?1",
+            params![id, now_secs()],
+        )?;
         tx.commit()?;
         self.job(id)
     }

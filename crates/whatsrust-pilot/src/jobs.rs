@@ -107,15 +107,15 @@ pub fn enqueue_owner_question(
     })
 }
 
-/// The last finished talk between the owner and this project's agent, if it is still fresh.
+/// The last talk between the owner and this project's agent, if it is still fresh. When the agent is
+/// still working on it, the question waits for that and then goes on.
 fn recent_talk(db: &Db, cfg: &Config, project: &str, agent: &str, chat: Option<&str>) -> Result<Option<i64>> {
     let me = cfg.self_chat();
     for j in db.jobs(None, 50)? {
         let fits = matches!(j.kind.as_str(), "ask" | "run")
-            && j.status == "done"
+            && (matches!(j.status.as_str(), "queued" | "running") || (j.status == "done" && j.session_id.is_some()))
             && j.project_id == project
             && j.agent_id == agent
-            && j.session_id.is_some()
             // Not what the pilot started by itself, or a contact asked.
             && (j.requested_by == "request" || requested_by_owner(cfg, &j.requested_by))
             && j.notify_jid.as_deref() == Some(me.as_str())

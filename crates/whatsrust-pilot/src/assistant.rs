@@ -452,7 +452,12 @@ fn run_tool(db: &mut Db, cfg: &Config, call: &Value, offset: i64, used: &mut Use
             let (project, hint) = (str_arg(call, "project"), str_arg(call, "question"));
             let id = enqueue_owner_question(db, cfg, project, &used.words, hint, chat.as_deref())?;
             used.agent = true;
-            Ok(format!("job #{id} queued; its answer will come to the owner's chat by itself"))
+            let busy = db.job(id)?.and_then(|j| j.parent_id).and_then(|p| db.job(p).ok().flatten());
+            let wait = busy
+                .filter(|p| matches!(p.status.as_str(), "queued" | "running"))
+                .map(|p| format!(" after job #{}, which the agent is still working on", p.id))
+                .unwrap_or_default();
+            Ok(format!("job #{id} queued; its answer will come to the owner's chat by itself{wait}"))
         }
         "new_contact" => {
             // Looking up many numbers is what WhatsApp bans for.
@@ -863,6 +868,27 @@ mod tests {
         let next = db.claim_next_job().unwrap().unwrap();
         assert_eq!((next.parent_id, next.session_id.as_deref()), (Some(work.id), Some("S1")));
         assert_eq!((next.chat_jid, next.request_id), (None, None), "no draft for Lise");
+        db.finish_job(next.id, "done", &Default::default()).unwrap();
+
+        // Asked while the agent still works: it waits, then goes on in the same conversation.
+        for (status, session) in [("done", Some("S2")), ("failed", None)] {
+            requests::work(&mut db, &cfg, r, Some("app"), "de novo").unwrap();
+            let busy = db.claim_next_job().unwrap().unwrap();
+            let llm = Script::new(vec![json!({"calls": [ask_agent]}), json!({"reply": "Asked."})]);
+            ask(&mut db, &cfg, &llm, "and the price?").unwrap();
+            assert!(llm.last().contains(&format!("after job #{}", busy.id)), "{}", llm.last());
+            assert!(db.claim_next_job().unwrap().is_none(), "waits for its answer");
+            db.set_job_session(busy.id, "S2").unwrap();
+            db.finish_job(busy.id, status, &Default::default()).unwrap();
+            let q = db.claim_next_job().unwrap().unwrap();
+            assert_eq!(q.parent_id, Some(busy.id));
+            assert!(q.question.starts_with("and the price?"));
+            if session.is_some() {
+                assert_eq!(q.session_id.as_deref(), session);
+            }
+            db.finish_job(q.id, "done", &Default::default()).unwrap();
+        }
+        let work = db.last_request_job(r).unwrap().unwrap();
         // The plan of that work is still the newest one.
         assert_eq!(db.last_request_job(r).unwrap().unwrap().id, work.id);
     }
