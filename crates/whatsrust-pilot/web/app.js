@@ -97,9 +97,12 @@ function renderInbox() {
   const current = state.route.view === "chat" ? state.route.jid : null;
 
   const missed = state.inbox.missed || [];
-  const all = missed.length ? [{ missed: true, project: null, chats: missed }, ...state.inbox.groups] : state.inbox.groups;
+  const off = state.inbox.ai_off || [];
+  const all = [...state.inbox.groups];
+  if (missed.length) all.unshift({ missed: true, project: null, chats: missed });
+  if (off.length) all.push({ off: true, project: null, chats: off });
   const groups = all.map((g) => {
-    const key = g.missed ? "__missed" : g.project ? g.project.id : "__unassigned";
+    const key = g.missed ? "__missed" : g.off ? "__ai_off" : g.project ? g.project.id : "__unassigned";
     const chats = g.chats.filter((c) => {
       if (only && !g.missed && !needsAttention(c)) return false;
       if (!q) return true;
@@ -112,12 +115,12 @@ function renderInbox() {
     }
     const collapsed = state.collapsed.has(key) && !q;
     const unread = chats.reduce((n, c) => n + (c.unread || 0), 0);
-    const title = g.missed ? "Waiting, not summarized" : g.project ? g.project.name : "Unassigned";
+    const title = g.missed ? "Waiting, not summarized" : g.off ? "AI off" : g.project ? g.project.name : "Unassigned";
     const header = h(
       "button",
       {
         class: "group-head" + (g.project ? "" : " unassigned"),
-        title: g.missed ? "Came in while the pilot was off, too old to be summarized by itself. Open a chat and press Re-triage." : null,
+        title: g.missed ? "Came in while the pilot was off, too old to be summarized by itself. Open a chat and press Re-triage." : g.off ? "No summaries, digest, drafts or agents for these chats." : null,
         onclick: () => {
           state.collapsed.has(key) ? state.collapsed.delete(key) : state.collapsed.add(key);
           localStorage.setItem("collapsed", JSON.stringify([...state.collapsed]));
@@ -160,7 +163,7 @@ function chatItem(c, active) {
       h(
         "div",
         { class: "row" },
-        h("span", { class: "summary-line" }, c.summary || (c.triaged ? "" : "not summarized yet")),
+        h("span", { class: "summary-line" }, c.summary || (c.triaged || c.ai_off ? "" : "not summarized yet")),
         h(
           "span",
           { class: "badges" },
@@ -212,13 +215,22 @@ function renderChat(data, scrollTop) {
         )
       : null;
 
-  const triageBtn = h("button", { class: "btn", onclick: (e) => retriage(c.jid, e.target) }, "Re-triage");
+  const triageBtn = c.ai_off ? null : h("button", { class: "btn", onclick: (e) => retriage(c.jid, e.target) }, "Re-triage");
+  const aiBtn = h(
+    "button",
+    {
+      class: "btn",
+      title: c.ai_off ? "Let the AI summarize and draft in this chat again" : "No summaries, digest, drafts or agents for this chat",
+      onclick: () => setAiOff(c.jid, !c.ai_off),
+    },
+    c.ai_off ? "Turn AI on" : "Turn AI off",
+  );
 
   const header = h(
     "div",
     { class: "chat-head" },
     h("div", {}, h("h2", {}, chatName(c)), h("div", { class: "muted small" }, c.jid)),
-    h("div", { class: "chat-actions" }, select, source, triageBtn),
+    h("div", { class: "chat-actions" }, select, source, triageBtn, aiBtn),
   );
 
   const msgs = h(
@@ -230,11 +242,23 @@ function renderChat(data, scrollTop) {
     data.messages.map(messageEl),
   );
 
-  const s = data.summary;
   const side = h(
     "div",
     { class: "side" },
     composer(data),
+    c.ai_off ? h("p", { class: "muted" }, "AI is off for this chat: no summaries, digest, drafts or agents.") : aiPanel(data),
+  );
+
+  main.replaceChildren(h("div", { class: "chat" }, header, h("div", { class: "chat-body" }, msgs, side)));
+  if (scrollTop === null || scrollTop === undefined) msgs.scrollTop = msgs.scrollHeight;
+  else msgs.scrollTop = scrollTop;
+}
+
+// What the AI knows about the chat and can do in it.
+function aiPanel(data) {
+  const c = data.chat;
+  const s = data.summary;
+  return [
     h("h3", {}, "Summary ", intentBadge(s ? s.intent : c.intent)),
     s
       ? [
@@ -251,11 +275,7 @@ function renderChat(data, scrollTop) {
       : h("p", { class: "muted" }, "Not summarized yet. Use Re-triage to summarize now."),
     recapBox(c.jid),
     askBox(data),
-  );
-
-  main.replaceChildren(h("div", { class: "chat" }, header, h("div", { class: "chat-body" }, msgs, side)));
-  if (scrollTop === null || scrollTop === undefined) msgs.scrollTop = msgs.scrollHeight;
-  else msgs.scrollTop = scrollTop;
+  ];
 }
 
 function messageEl(m) {
@@ -727,7 +747,7 @@ function composer(data) {
   const area = h("textarea", {
     class: "reply-text",
     rows: "4",
-    placeholder: "Write a reply, or let the AI draft one",
+    placeholder: c.ai_off ? "Write a reply" : "Write a reply, or let the AI draft one",
     "aria-label": "Reply",
     oninput: (e) => {
       state.compose.text = e.target.value;
@@ -769,8 +789,8 @@ function composer(data) {
     h("h3", {}, d ? "Draft reply" : "Reply"),
     origin,
     area,
-    instruction,
-    h("div", { class: "compose-actions" }, send, gen, discard),
+    c.ai_off ? null : instruction,
+    h("div", { class: "compose-actions" }, send, c.ai_off ? null : gen, discard),
     status,
   );
 }
@@ -823,6 +843,15 @@ async function discardDraft(jid, id) {
 async function setProject(jid, project) {
   try {
     await api("/api/chat/project", { jid, project: project || null });
+    await Promise.all([loadChat(jid, { keepScroll: true }), loadInbox()]);
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+async function setAiOff(jid, off) {
+  try {
+    await api("/api/chat/ai", { jid, off });
     await Promise.all([loadChat(jid, { keepScroll: true }), loadInbox()]);
   } catch (e) {
     alert(e.message);

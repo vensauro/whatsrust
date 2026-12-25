@@ -247,6 +247,17 @@ impl Web {
                     }
                 }
             }
+            ("POST", "/api/chat/ai") => {
+                let body = json_body(req)?;
+                let mut db = self.db(&cfg)?;
+                let jid = chat_param(&db, body.get("jid").and_then(Value::as_str))?;
+                let off = body.get("off").and_then(Value::as_bool).context("missing off")?;
+                if db.chat(&jid)?.is_none() {
+                    return Ok(Response::error(404, format!("unknown chat {jid}")));
+                }
+                db.set_ai_off(&jid, off)?;
+                Response::ok(json!({ "ok": true, "ai_off": off }))
+            }
             ("POST", "/api/chat/triage") => {
                 let body = json_body(req)?;
                 let db = self.db(&cfg)?;
@@ -519,17 +530,20 @@ fn chat_brief(db: &Db, c: &ChatRow, s: Option<&SummaryRow>) -> Result<Value> {
         "suggested": c.suggested_project_id.as_ref().map(|id| json!({ "id": id, "confidence": c.suggested_confidence })),
         "summary": s.map(|s| s.text.clone()),
         "triaged": c.last_triaged_at.is_some(),
+        "ai_off": c.ai_off,
     }))
 }
 
 /// Chats active in the last `days`, grouped by project (config order), Unassigned last. `missed`
 /// has the chats that came in while the pilot was off and are too old to be triaged by themselves;
-/// they are left out of the groups.
+/// they and the chats with AI off (`ai_off`) are left out of the groups.
 pub fn inbox_json(db: &Db, cfg: &Config, days: u32) -> Result<Value> {
     let since = now_secs() - i64::from(days) * 86_400;
     let mut rows = db.inbox(since, 1000)?;
     let missed = crate::assist::missed_chats(db, cfg, now_secs())?;
     rows.retain(|(c, _)| !missed.iter().any(|m| m.chat_jid == c.chat_jid));
+    let (off, rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(c, _)| c.ai_off);
+    let off = off.iter().map(|(c, _)| chat_brief(db, c, None)).collect::<Result<Vec<_>>>()?;
     let missed = missed
         .iter()
         .map(|c| chat_brief(db, c, db.latest_summary(&c.chat_jid)?.as_ref()))
@@ -551,7 +565,7 @@ pub fn inbox_json(db: &Db, cfg: &Config, days: u32) -> Result<Value> {
     }
     out.push(json!({ "project": null, "chats": groups.remove(&None).unwrap_or_default() }));
     let failed_sends = db.count_audit_since("send_failed", now_secs() - 86_400)?;
-    Ok(json!({ "days": days, "missed": missed, "groups": out, "failed_sends_24h": failed_sends }))
+    Ok(json!({ "days": days, "missed": missed, "groups": out, "ai_off": off, "failed_sends_24h": failed_sends }))
 }
 
 /// Audit log entries, newest first, with chat names resolved.
@@ -1113,5 +1127,10 @@ workdir = "."
         let inbox = inbox_json(&db, &cfg, 7).unwrap();
         assert_eq!(inbox["groups"][0]["chats"][0]["unread"], 0, "viewing marks the chat seen");
         assert!(chat_json(&mut db, &cfg, "9@s.whatsapp.net", None, 50).unwrap().is_none());
+
+        db.set_ai_off("1@s.whatsapp.net", true).unwrap();
+        let inbox = inbox_json(&db, &cfg, 7).unwrap();
+        assert_eq!(inbox["groups"][0]["chats"], json!([]));
+        assert_eq!(inbox["ai_off"][0]["jid"], "1@s.whatsapp.net");
     }
 }

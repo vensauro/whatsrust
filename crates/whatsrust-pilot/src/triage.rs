@@ -109,12 +109,16 @@ impl Triage {
     }
 
     /// Triage one chat. `force` (on-demand) bypasses `enabled`, the group/unassigned/level-0
-    /// filters and the daily cap, and summarizes even when nothing is new.
+    /// filters and the daily cap, and summarizes even when nothing is new. A chat with AI off
+    /// is never triaged, not even with `force`.
     pub fn triage_chat(&mut self, chat_jid: &str, force: bool) -> Result<Outcome> {
         let cfg = self.cfg.current();
         let Some(chat) = self.db.chat(chat_jid)? else {
             return Ok(Outcome::Skipped("unknown chat".into()));
         };
+        if chat.ai_off {
+            return self.skip(&chat, "AI is off for this chat");
+        }
         if !force && !cfg.triage.enabled {
             return Ok(Outcome::Skipped("triage disabled".into()));
         }
@@ -756,6 +760,32 @@ automation = 0
             "intent": "needs_reply",
             "project": project.map(|(id, c)| json!({"id": id, "confidence": c})),
         })
+    }
+
+    #[test]
+    fn a_chat_with_ai_off_never_reaches_the_model() {
+        let (mut t, seen) = setup(reply(Some(("shop", 0.9))));
+        let jid = "5511@s.whatsapp.net";
+        let now = now_secs();
+        add(&mut t, "A", jid, now - 50, "oi");
+        t.triage_chat(jid, false).unwrap();
+        let calls = seen.lock().unwrap().len();
+        assert_eq!(calls, 1);
+
+        t.db.set_ai_off(jid, true).unwrap();
+        assert_eq!(t.db.chat(jid).unwrap().unwrap().intent, None, "nothing left to ask of the owner");
+        add(&mut t, "B", jid, now - 10, "segredo");
+        for force in [false, true] {
+            assert!(matches!(t.triage_chat(jid, force).unwrap(), Outcome::Skipped(_)));
+        }
+        assert!(t.draft(jid, None, "llm:ui").is_err());
+        assert!(t.recap(jid, 0).is_err());
+        assert_eq!(seen.lock().unwrap().len(), calls, "no model call");
+        let digest = crate::assist::digest(&t.db, &t.cfg.current(), None, now - 100).unwrap();
+        assert_eq!(digest, "Nothing new in that period.");
+
+        t.db.set_ai_off(jid, false).unwrap();
+        assert!(matches!(t.triage_chat(jid, true).unwrap(), Outcome::Triaged { .. }));
     }
 
     #[test]

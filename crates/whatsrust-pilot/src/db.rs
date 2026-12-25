@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS messages (
@@ -138,6 +138,10 @@ const SCHEMA_V6: &str = "
 ALTER TABLE jobs ADD COLUMN branch TEXT;
 ALTER TABLE jobs ADD COLUMN pr_url TEXT;
 ALTER TABLE jobs ADD COLUMN test_status TEXT;   -- passed | failed | none
+";
+
+const SCHEMA_V8: &str = "
+ALTER TABLE chats ADD COLUMN ai_off INTEGER NOT NULL DEFAULT 0;   -- 1 = the owner keeps AI out of this chat
 ";
 
 const SCHEMA_V7: &str = "
@@ -300,6 +304,9 @@ impl Db {
         }
         if version < 7 {
             conn.execute_batch(&format!("BEGIN; {SCHEMA_V7} PRAGMA user_version = 7; COMMIT;"))?;
+        }
+        if version < 8 {
+            conn.execute_batch(&format!("BEGIN; {SCHEMA_V8} PRAGMA user_version = 8; COMMIT;"))?;
         }
         // Only when something changed: writing user_version is a commit that bumps every other
         // connection's `data_version`, which the web UI reads as "the database changed".
@@ -578,6 +585,47 @@ impl Db {
         ))?;
         let rows = stmt.query_map(params![since_ts, until_ts], chat_row)?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Keep AI out of a chat, or let it back in. Turning it off also clears what triage wanted
+    /// from the owner and stops the chat's queued or running agent jobs.
+    pub fn set_ai_off(&mut self, chat_jid: &str, off: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET ai_off = ?2, intent = CASE WHEN ?2 THEN NULL ELSE intent END, updated_at = ?3
+             WHERE chat_jid = ?1",
+            params![chat_jid, off, now_secs()],
+        )?;
+        if off {
+            let ids = {
+                let mut stmt =
+                    self.conn.prepare("SELECT id FROM jobs WHERE chat_jid = ?1 AND status IN ('queued', 'running')")?;
+                let rows = stmt.query_map(params![chat_jid], |r| r.get(0))?;
+                rows.collect::<std::result::Result<Vec<i64>, _>>()?
+            };
+            for id in ids {
+                self.request_cancel(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Chats the owner keeps AI out of, by most recent activity.
+    pub fn ai_off_chats(&self) -> Result<Vec<ChatRow>> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT {CHAT_COLUMNS} FROM chats WHERE ai_off = 1 ORDER BY last_message_at DESC"))?;
+        let rows = stmt.query_map([], chat_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Fails when the owner keeps AI out of this chat. Called before anything that would show
+    /// the chat to a model or an agent.
+    pub fn ensure_ai_on(&self, chat_jid: &str) -> Result<()> {
+        if let Some(c) = self.chat(chat_jid)?.filter(|c| c.ai_off) {
+            let name = c.name.unwrap_or(c.chat_jid);
+            bail!("AI is off for {name}. Turn it on in the chat's page or with /ai on {name}");
+        }
+        Ok(())
     }
 
     /// Set (or clear, with `None`) a chat's project. Clearing also clears the source, so the
@@ -1208,9 +1256,9 @@ impl Db {
             // have a value. Triage runs again over the merged history.
             tx.execute(
                 "INSERT INTO chats (chat_jid, name, is_group, last_message_at, last_message_id, project_id,
-                                    project_source, project_confidence, intent, updated_at)
+                                    project_source, project_confidence, intent, ai_off, updated_at)
                  SELECT ?2, name, is_group, last_message_at, last_message_id, project_id, project_source,
-                        project_confidence, intent, ?3
+                        project_confidence, intent, ai_off, ?3
                  FROM chats WHERE chat_jid = ?1
                  ON CONFLICT(chat_jid) DO UPDATE SET
                      name = COALESCE(chats.name, excluded.name),
@@ -1223,6 +1271,7 @@ impl Db {
                                                ELSE chats.project_confidence END,
                      project_id = COALESCE(chats.project_id, excluded.project_id),
                      intent = COALESCE(chats.intent, excluded.intent),
+                     ai_off = MAX(chats.ai_off, excluded.ai_off),
                      last_triaged_ts = NULL,
                      updated_at = excluded.updated_at",
                 params![alias, canonical, now_secs()],
@@ -1271,6 +1320,8 @@ pub struct ChatRow {
     pub last_triaged_ts: Option<i64>,
     /// Newest message timestamp the owner has viewed in the UI.
     pub last_seen_at: i64,
+    /// The owner keeps AI out of this chat.
+    pub ai_off: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1407,7 +1458,8 @@ const NOT_CONVERSATION: &str = "message_id NOT IN (SELECT message_id FROM bot_me
     AND message_id NOT IN (SELECT message_id FROM commands)";
 
 const CHAT_COLUMNS: &str = "chat_jid, name, is_group, last_message_at, project_id, project_source,
-    project_confidence, suggested_project_id, suggested_confidence, intent, last_triaged_at, last_triaged_ts, last_seen_at";
+    project_confidence, suggested_project_id, suggested_confidence, intent, last_triaged_at, last_triaged_ts, last_seen_at,
+    ai_off";
 
 fn chat_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatRow> {
     Ok(ChatRow {
@@ -1424,6 +1476,7 @@ fn chat_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatRow> {
         last_triaged_at: r.get(10)?,
         last_triaged_ts: r.get(11)?,
         last_seen_at: r.get(12)?,
+        ai_off: r.get(13)?,
     })
 }
 
@@ -1631,6 +1684,19 @@ mod tests {
         assert!(db.sender_names("g@g.us").unwrap().is_empty());
         db.set_chat_name("5511@s.whatsapp.net", "Carol").unwrap();
         assert_eq!(db.sender_names("g@g.us").unwrap()["5511@s.whatsapp.net"], "Carol");
+    }
+
+    #[test]
+    fn ai_off_survives_merging_a_lid_chat() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.insert_message(&msg("A", "77@lid", 100), Source::Live).unwrap();
+        db.insert_message(&msg("B", "5511@s.whatsapp.net", 200), Source::Live).unwrap();
+        db.set_ai_off("77@lid", true).unwrap();
+        db.add_alias("77@lid", "5511@s.whatsapp.net").unwrap();
+        assert!(db.ensure_ai_on("5511@s.whatsapp.net").is_err());
+        assert_eq!(db.ai_off_chats().unwrap().len(), 1);
+        db.set_ai_off("5511@s.whatsapp.net", false).unwrap();
+        db.ensure_ai_on("5511@s.whatsapp.net").unwrap();
     }
 
     #[test]

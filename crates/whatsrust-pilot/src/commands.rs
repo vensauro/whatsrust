@@ -1,4 +1,5 @@
-//! WhatsApp commands: `/resume`, `/digest`, `/draft`, `/tag`, `/ask`, `/jobs`, `/cancel`, `/help`.
+//! WhatsApp commands: `/resume`, `/digest`, `/draft`, `/tag`, `/ai`, `/ask`, `/jobs`, `/cancel`,
+//! `/help`.
 //!
 //! - Accepted from the owner (always) and from `[[senders]]` for the commands they allow;
 //!   anyone else is ignored silently.
@@ -21,8 +22,8 @@ use crate::http::DaemonClient;
 use crate::jobs::Request;
 use crate::triage::Triage;
 
-/// Commands the router runs.
-const RUNNABLE: &[&str] = &["help", "resume", "digest", "draft", "tag", "ask", "fix", "jobs", "cancel"];
+/// Commands the router runs. `/ai` is not in `config::COMMANDS`: only the owner may use it.
+const RUNNABLE: &[&str] = &["help", "resume", "digest", "draft", "tag", "ai", "ask", "fix", "jobs", "cancel"];
 const MAX_AGE_SECS: i64 = 600;
 
 /// A stored live message that starts with `/`.
@@ -249,6 +250,29 @@ impl Commands {
                     Ok(format!("*{}* → {} (manual).", display_name(&chat), p.name))
                 }
             }
+            "ai" => {
+                let (switch, target) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+                let off = match switch.to_ascii_lowercase().as_str() {
+                    "off" => true,
+                    "on" => false,
+                    "" => {
+                        let names: Vec<String> = self.triage.db().ai_off_chats()?.iter().map(display_name).collect();
+                        return Ok(if names.is_empty() {
+                            "AI is on for every chat. Turn it off for one with /ai off <chat>.".into()
+                        } else {
+                            format!("AI is off for {} chat(s): {}", names.len(), names.join(", "))
+                        });
+                    }
+                    _ => bail!("usage: /ai off <chat>, /ai on <chat>, or /ai for the list"),
+                };
+                let chat = self.target_chat(target, m)?;
+                self.triage.db_mut().set_ai_off(&chat.chat_jid, off)?;
+                Ok(if off {
+                    format!("*{}*: AI off. No summaries, digest, drafts or agents.", display_name(&chat))
+                } else {
+                    format!("*{}*: AI on, from the next message.", display_name(&chat))
+                })
+            }
             "ask" => self.ask(args, m),
             "fix" => self.fix(args, m),
             "jobs" => {
@@ -440,6 +464,7 @@ impl Commands {
 
     /// The chat's summary, refreshed first when messages arrived after it.
     fn resume(&mut self, chat: &ChatRow) -> Result<String> {
+        self.triage.db().ensure_ai_on(&chat.chat_jid)?;
         let stale =
             self.triage.db().latest_summary(&chat.chat_jid)?.is_none_or(|s| s.last_message_ts < chat.last_message_at);
         if stale {
@@ -498,6 +523,7 @@ Commands (replies come here, to your own chat):
 /digest [project|unassigned] [24h|3d] — what happened, chats that need you first
 /draft <chat>: <instruction> — draft a reply for you to approve in the UI. In a chat: /draft <instruction>
 /tag <chat> <project|none> — set a chat's project. In a chat: /tag <project>
+/ai off <chat> — keep AI out of a chat; /ai on <chat> undoes it, /ai lists them
 /ask <project> <question> — a coding agent reads the project (read-only) and answers here. In a chat: /ask <question>, the answer is also saved as a draft
 /ask #<job> <question> — follow up on a job's answer
 /fix <project> <what to change> — a coding agent changes the project on a new branch and opens a pull request for you to review. In a chat: /fix <what to change>
@@ -643,6 +669,20 @@ workdir = "."
         assert_eq!(parse("/home/user/file"), None);
         assert_eq!(parse("/ "), None);
         assert_eq!(parse("hello /resume"), None);
+    }
+
+    #[test]
+    fn ai_off_and_on() {
+        let (mut c, sent) = setup();
+        let me = c.cfg.current().self_chat();
+        let mut run = |id: &str, text: &str| c.handle(&cmd(id, &me, &me, true, text)).unwrap().unwrap();
+        assert!(run("1", "/ai").contains("on for every chat"));
+        assert!(run("2", "/ai off Ana").contains("*Ana*: AI off"));
+        assert!(run("3", "/ai").contains("1 chat(s): Ana"));
+        assert!(run("4", "/resume Ana").contains("AI is off for Ana"));
+        assert!(run("5", "/ai on Ana").contains("AI on"));
+        assert!(run("6", "/ai maybe").contains("usage"));
+        assert_eq!(sent.lock().unwrap().len(), 6);
     }
 
     #[test]

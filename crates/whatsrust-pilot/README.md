@@ -103,6 +103,7 @@ Send them from your own WhatsApp, in any chat. Replies come to your own chat.
 |---------|--------------|
 | `/resume <chat>` | summary and open items of a chat (name or number); in a chat: `/resume` |
 | `/digest [project\|unassigned] [24h\|3d]` | what happened, chats that need you first |
+| `/ai off <chat>`, `/ai on <chat>`, `/ai` | keep AI out of a chat, let it back in, list them (owner only). Off means no summaries, digest, drafts or agents, even on demand; messages are still stored. Same switch in the chat's page: "Turn AI off" |
 | `/draft <chat>: <instruction>` | draft a reply to approve in the UI; in a chat: `/draft <instruction>` |
 | `/tag <chat> <project\|none>` | set a chat's project; in a chat: `/tag <project>` |
 | `/ask <project> <question>` | read-only agent answer; in a chat the answer is also saved as a draft |

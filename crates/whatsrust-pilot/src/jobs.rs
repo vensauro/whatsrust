@@ -88,6 +88,9 @@ pub fn enqueue_ask(db: &mut Db, cfg: &Config, req: &Request<'_>) -> Result<i64> 
     if cfg.agents.iter().all(|a| a.id != agent_id) {
         bail!("agent {agent_id:?} is not configured anymore");
     }
+    if let Some(c) = &chat {
+        db.ensure_ai_on(c)?;
+    }
     db.insert_job(&NewJob {
         kind: "ask".into(),
         project_id,
@@ -122,6 +125,9 @@ pub fn enqueue_fix(db: &mut Db, cfg: &Config, req: &Request<'_>) -> Result<i64> 
     }
     if cfg.agents.iter().all(|a| a.id != agent) {
         bail!("agent {agent:?} is not configured anymore");
+    }
+    if let Some(c) = chat_jid {
+        db.ensure_ai_on(c)?;
     }
     db.insert_job(&NewJob {
         kind: "fix".into(),
@@ -207,7 +213,7 @@ fn queue_auto(
     let Some(chat) = db.chat(chat_jid)? else {
         return Ok(None);
     };
-    if db.active_job_for_chat(chat_jid)? {
+    if chat.ai_off || db.active_job_for_chat(chat_jid)? {
         return Ok(None);
     }
     if db.jobs(Some(chat_jid), 1)?.first().is_some_and(|j| j.created_at >= chat.last_message_at) {

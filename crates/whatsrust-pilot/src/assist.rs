@@ -37,6 +37,7 @@ pub fn draft_reply(
     source: &str,
 ) -> Result<DraftRow> {
     let chat = db.chat(chat_jid)?.with_context(|| format!("unknown chat {chat_jid}"))?;
+    db.ensure_ai_on(chat_jid)?;
     let (msgs, _) = db.messages_after(chat_jid, i64::MIN, DRAFT_MESSAGES)?;
     if msgs.is_empty() {
         bail!("{} has no messages to answer", display_name(&chat));
@@ -135,6 +136,7 @@ pub struct Recap {
 /// Summarize the messages of `chat_jid` newer than `since_ts`.
 pub fn recap(db: &mut Db, cfg: &Config, llm: &dyn Llm, chat_jid: &str, since_ts: i64) -> Result<Recap> {
     let chat = db.chat(chat_jid)?.with_context(|| format!("unknown chat {chat_jid}"))?;
+    db.ensure_ai_on(chat_jid)?;
     let (msgs, total) = db.messages_after(chat_jid, since_ts, RECAP_MESSAGES)?;
     if msgs.is_empty() {
         bail!("no messages in {} for that period", display_name(&chat));
@@ -189,7 +191,9 @@ pub fn missed_chats(db: &Db, cfg: &Config, now: i64) -> Result<Vec<ChatRow>> {
     let since = open_gap(db, cfg, now)?.map_or(window, |gap| gap.min(window));
     let mut chats = db.missed_chats(since, now - cfg.triage.max_age_hours as i64 * 3600)?;
     chats.retain(|c| {
-        !cfg.is_owner(&c.chat_jid) && (!c.is_group || cfg.triage.include_groups || cfg.trusted(&c.chat_jid).is_some())
+        !c.ai_off
+            && !cfg.is_owner(&c.chat_jid)
+            && (!c.is_group || cfg.triage.include_groups || cfg.trusted(&c.chat_jid).is_some())
     });
     Ok(chats)
 }
@@ -247,8 +251,8 @@ pub fn needs_attention(c: &ChatRow) -> bool {
     c.intent.as_deref().is_some_and(|i| i != "none")
 }
 
-/// The chats of a digest with their latest summaries: the owner's own chat excluded; chats
-/// that need the owner first, then newest first. `project` as in [`digest`].
+/// The chats of a digest with their latest summaries: the owner's own chat and chats with
+/// AI off excluded; chats that need the owner first, then newest first. `project` as in [`digest`].
 pub fn digest_items(
     db: &Db,
     cfg: &Config,
@@ -258,7 +262,7 @@ pub fn digest_items(
     let mut items: Vec<_> = db
         .inbox(since_ts, 500)?
         .into_iter()
-        .filter(|(c, _)| !cfg.is_owner(&c.chat_jid))
+        .filter(|(c, _)| !c.ai_off && !cfg.is_owner(&c.chat_jid))
         .filter(|(c, _)| match project {
             None => true,
             Some("unassigned") => c.project_id.is_none(),
