@@ -522,10 +522,18 @@ fn chat_brief(db: &Db, c: &ChatRow, s: Option<&SummaryRow>) -> Result<Value> {
     }))
 }
 
-/// Chats active in the last `days`, grouped by project (config order), Unassigned last.
+/// Chats active in the last `days`, grouped by project (config order), Unassigned last. `missed`
+/// has the chats that came in while the pilot was off and are too old to be triaged by themselves;
+/// they are left out of the groups.
 pub fn inbox_json(db: &Db, cfg: &Config, days: u32) -> Result<Value> {
     let since = now_secs() - i64::from(days) * 86_400;
-    let rows = db.inbox(since, 1000)?;
+    let mut rows = db.inbox(since, 1000)?;
+    let missed = crate::assist::missed_chats(db, cfg, now_secs())?;
+    rows.retain(|(c, _)| !missed.iter().any(|m| m.chat_jid == c.chat_jid));
+    let missed = missed
+        .iter()
+        .map(|c| chat_brief(db, c, db.latest_summary(&c.chat_jid)?.as_ref()))
+        .collect::<Result<Vec<_>>>()?;
     let mut order: Vec<String> = cfg.projects.iter().map(|p| p.id.clone()).collect();
     let mut groups: HashMap<Option<String>, Vec<Value>> = HashMap::new();
     for (c, s) in &rows {
@@ -543,7 +551,7 @@ pub fn inbox_json(db: &Db, cfg: &Config, days: u32) -> Result<Value> {
     }
     out.push(json!({ "project": null, "chats": groups.remove(&None).unwrap_or_default() }));
     let failed_sends = db.count_audit_since("send_failed", now_secs() - 86_400)?;
-    Ok(json!({ "days": days, "groups": out, "failed_sends_24h": failed_sends }))
+    Ok(json!({ "days": days, "missed": missed, "groups": out, "failed_sends_24h": failed_sends }))
 }
 
 /// Audit log entries, newest first, with chat names resolved.

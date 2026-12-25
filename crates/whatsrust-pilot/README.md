@@ -41,7 +41,9 @@ only over HTTP and never links the bridge or wa-rs.
    It backfills `ingest.backfill_days` of history, follows the daemon's event stream,
    triages chats in the background and serves the UI on `pilot.bind`. After a stop longer than
    `backfill_days` it reads history back to the last message it had, as far as the daemon has it;
-   chats idle for more than `triage.max_age_hours` are stored but not triaged by themselves.
+   chats idle for more than `triage.max_age_hours` are stored but not triaged by themselves. Those
+   still waiting for an answer are listed first in the inbox, under "Waiting, not summarized", and at
+   the end of `/digest`; "Re-triage" in the chat summarizes one.
 
 `pilot.toml` is reloaded when it changes; no restart needed. A config with errors is
 ignored (the previous one stays in use) and the error shows in the UI.
@@ -56,7 +58,8 @@ ignored (the previous one stays in use) and the error shows in the UI.
 
 It runs the daemon and the pilot in the background and checks them every 5 minutes: what
 stopped is started again. A Windows notification tells you when that happens, when they cannot
-start, and when WhatsApp has been disconnected for about 10 minutes. It works only while you are
+start, and when WhatsApp has been disconnected for about 10 minutes. When a program stopped because
+of a bug, the error is in `logs\crash.log`. It works only while you are
 signed in to Windows.
 
 `off` is also in the Start menu, as "Turn off whatsrust (comercial)". It keeps your messages,

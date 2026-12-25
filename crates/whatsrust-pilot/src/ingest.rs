@@ -28,6 +28,13 @@ const GAP_MARGIN_SECS: i64 = DAY;
 /// While messages stay missing, refresh the recorded gap at most this often.
 const GAP_REFRESH_SECS: i64 = 3600;
 
+/// Start of the long stop whose messages are still being filled in (see `Ingest::note_gap`). It
+/// closes `backfill_days` after it was last noted: by then the normal window covers everything since.
+pub fn open_gap(db: &Db, cfg: &Config, now: i64) -> Result<Option<i64>> {
+    let keep = i64::from(cfg.ingest.backfill_days.max(1)) * DAY;
+    Ok(db.history_gap()?.filter(|(_, noted_at)| now - noted_at < keep).map(|(since, _)| since))
+}
+
 /// What one inbound event means for the store.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -329,7 +336,7 @@ impl Ingest {
             return Ok(());
         }
         // An earlier gap may still be filling: keep the older start.
-        let since = match self.open_gap(cfg, now)? {
+        let since = match open_gap(&self.db, cfg, now)? {
             Some(s) => s.min(newest),
             None => newest,
         };
@@ -339,18 +346,11 @@ impl Ingest {
         self.db.set_history_gap(since, now)
     }
 
-    /// Start of the gap still being filled. It closes `backfill_days` after it was last noted:
-    /// by then the normal window covers everything since.
-    fn open_gap(&self, cfg: &Config, now: i64) -> Result<Option<i64>> {
-        let keep = i64::from(cfg.ingest.backfill_days.max(1)) * DAY;
-        Ok(self.db.history_gap()?.filter(|(_, noted_at)| now - noted_at < keep).map(|(since, _)| since))
-    }
-
     /// Oldest timestamp to import: `backfill_days` ago, or further back to cover a gap.
     fn history_floor(&mut self, cfg: &Config, now: i64) -> Result<i64> {
         self.note_gap(cfg, now)?;
         let window = now - i64::from(cfg.ingest.backfill_days) * DAY;
-        Ok(match self.open_gap(cfg, now)? {
+        Ok(match open_gap(&self.db, cfg, now)? {
             Some(since) => window.min(since - GAP_MARGIN_SECS),
             None => window,
         })

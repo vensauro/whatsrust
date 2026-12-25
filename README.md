@@ -281,6 +281,7 @@ Inbound messages arrive as `WhatsAppInbound` with sender, JID, message ID, reply
 | `WHATSRUST_PORT` | `7270` | API server port (0 = disabled) |
 | `WHATSRUST_BIND` | `127.0.0.1` | API bind address |
 | `WHATSRUST_API_TOKEN` | *(none)* | Bearer token for API auth |
+| `WHATSRUST_AUTO_MARK_READ` | `0` | `1` sends a read receipt for every incoming message as it arrives |
 | `BACKUP_DIR` | `whatsapp.db.backups` | SQLite backup directory |
 | `RUST_LOG` | `info` | Log level (`debug` for protocol) |
 

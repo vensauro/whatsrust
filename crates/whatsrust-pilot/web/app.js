@@ -96,10 +96,12 @@ function renderInbox() {
   const only = document.getElementById("only-attention").checked;
   const current = state.route.view === "chat" ? state.route.jid : null;
 
-  const groups = state.inbox.groups.map((g) => {
-    const key = g.project ? g.project.id : "__unassigned";
+  const missed = state.inbox.missed || [];
+  const all = missed.length ? [{ missed: true, project: null, chats: missed }, ...state.inbox.groups] : state.inbox.groups;
+  const groups = all.map((g) => {
+    const key = g.missed ? "__missed" : g.project ? g.project.id : "__unassigned";
     const chats = g.chats.filter((c) => {
-      if (only && !needsAttention(c)) return false;
+      if (only && !g.missed && !needsAttention(c)) return false;
       if (!q) return true;
       return [c.name, c.jid, c.summary].some((s) => s && s.toLowerCase().includes(q));
     });
@@ -110,11 +112,12 @@ function renderInbox() {
     }
     const collapsed = state.collapsed.has(key) && !q;
     const unread = chats.reduce((n, c) => n + (c.unread || 0), 0);
-    const title = g.project ? g.project.name : "Unassigned";
+    const title = g.missed ? "Waiting, not summarized" : g.project ? g.project.name : "Unassigned";
     const header = h(
       "button",
       {
         class: "group-head" + (g.project ? "" : " unassigned"),
+        title: g.missed ? "Came in while the pilot was off, too old to be summarized by itself. Open a chat and press Re-triage." : null,
         onclick: () => {
           state.collapsed.has(key) ? state.collapsed.delete(key) : state.collapsed.add(key);
           localStorage.setItem("collapsed", JSON.stringify([...state.collapsed]));

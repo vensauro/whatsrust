@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::config::{bare_jid, normalize_jid, Config};
 use crate::db::{now_secs, ChatRow, Db, DraftRow, Message, SummaryRow};
+use crate::ingest::open_gap;
 use crate::llm::{record_usage, Llm};
 use crate::triage::{format_ts, project_brief, short_jid};
 
@@ -177,13 +178,46 @@ pub fn display_name(c: &ChatRow) -> String {
     c.name.clone().unwrap_or_else(|| short_jid(&c.chat_jid))
 }
 
+/// Chats with messages waiting that are too old to be triaged by themselves
+/// (`triage.max_age_hours`): what came in while the pilot was off. Goes back `backfill_days`, or
+/// to the start of a longer stop. Empty when triage is off.
+pub fn missed_chats(db: &Db, cfg: &Config, now: i64) -> Result<Vec<ChatRow>> {
+    if !cfg.triage.enabled {
+        return Ok(Vec::new());
+    }
+    let window = now - i64::from(cfg.ingest.backfill_days) * 86_400;
+    let since = open_gap(db, cfg, now)?.map_or(window, |gap| gap.min(window));
+    let mut chats = db.missed_chats(since, now - cfg.triage.max_age_hours as i64 * 3600)?;
+    chats.retain(|c| {
+        !cfg.is_owner(&c.chat_jid) && (!c.is_group || cfg.triage.include_groups || cfg.trusted(&c.chat_jid).is_some())
+    });
+    Ok(chats)
+}
+
+/// The digest's note about [`missed_chats`], if there are any.
+fn missed_note(db: &Db, cfg: &Config) -> Result<Option<String>> {
+    const NAMES: usize = 10;
+    let missed = missed_chats(db, cfg, now_secs())?;
+    if missed.is_empty() {
+        return Ok(None);
+    }
+    let mut names = missed.iter().take(NAMES).map(display_name).collect::<Vec<_>>().join(", ");
+    if missed.len() > NAMES {
+        names.push_str(&format!(" and {} more", missed.len() - NAMES));
+    }
+    Ok(Some(format!("⚠ {} older chat(s) waiting, not summarized: {names}", missed.len())))
+}
+
 /// A WhatsApp-formatted digest of chats active since `since_ts`, chats that need the owner
 /// first. `project`: `None` for all, `Some("unassigned")` for chats without a project.
+/// Without a project it ends with the chats missed while the pilot was off.
 /// Built from stored summaries; makes no LLM call.
 pub fn digest(db: &Db, cfg: &Config, project: Option<&str>, since_ts: i64) -> Result<String> {
     let items = digest_items(db, cfg, project, since_ts)?;
+    let missed = if project.is_none() { missed_note(db, cfg)? } else { None };
+    let missed = missed.map(|m| format!("\n\n{m}")).unwrap_or_default();
     if items.is_empty() {
-        return Ok("Nothing new in that period.".into());
+        return Ok(format!("Nothing new in that period.{missed}"));
     }
     let mut out = String::new();
     let mut needs = 0;
@@ -205,7 +239,7 @@ pub fn digest(db: &Db, cfg: &Config, project: Option<&str>, since_ts: i64) -> Re
         let line = s.as_ref().map(|s| first_sentence(&s.text, 160)).unwrap_or_else(|| "(not summarized yet)".into());
         out.push_str(&format!("• {badge}*{}*{project}: {line}\n", display_name(c)));
     }
-    Ok(format!("{} chat(s), {needs} need you:\n{out}", items.len()).trim_end().to_string())
+    Ok(format!("{} chat(s), {needs} need you:\n{}{missed}", items.len(), out.trim_end()))
 }
 
 /// Whether the latest triage left something for the owner.
@@ -382,6 +416,30 @@ mod tests {
         assert!(digest(&db, &cfg(), Some("shop"), now - 3600).unwrap().starts_with("1 chat(s)"));
         assert!(digest(&db, &cfg(), Some("unassigned"), now - 3600).unwrap().contains("Ana"));
         assert_eq!(digest(&db, &cfg(), None, now + 10).unwrap(), "Nothing new in that period.");
+    }
+
+    #[test]
+    fn chats_missed_during_a_long_stop_are_listed() {
+        const DAY: i64 = 86_400;
+        let (mut db, cfg, now) = (Db::open_in_memory().unwrap(), cfg(), now_secs());
+        msg(&mut db, "OLD", "5@s.whatsapp.net", false, now - 13 * DAY); // before the stop
+        msg(&mut db, "A", "1@s.whatsapp.net", false, now - 10 * DAY);
+        msg(&mut db, "B", "2@s.whatsapp.net", false, now - 4 * DAY);
+        msg(&mut db, "C", "3@s.whatsapp.net", false, now - 4 * DAY);
+        msg(&mut db, "D", "3@s.whatsapp.net", true, now - 3 * DAY); // answered from the phone
+        msg(&mut db, "E", "4@s.whatsapp.net", false, now - 3600); // recent: triaged by itself
+        msg(&mut db, "F", "9@s.whatsapp.net", false, now - 4 * DAY); // the owner's own chat
+        let jids =
+            |db: &Db| -> Vec<String> { missed_chats(db, &cfg, now).unwrap().into_iter().map(|c| c.chat_jid).collect() };
+        assert_eq!(jids(&db), ["2@s.whatsapp.net"], "no long stop: only the normal window");
+
+        db.set_history_gap(now - 12 * DAY, now).unwrap();
+        assert_eq!(jids(&db), ["2@s.whatsapp.net", "1@s.whatsapp.net"]);
+        let text = digest(&db, &cfg, None, now + 10).unwrap();
+        assert!(text.ends_with("⚠ 2 older chat(s) waiting, not summarized: 2, 1"), "{text}");
+
+        db.finish_triage("2@s.whatsapp.net", Some("none"), now - 4 * DAY).unwrap();
+        assert_eq!(jids(&db), ["1@s.whatsapp.net"], "gone once triaged");
     }
 
     #[test]

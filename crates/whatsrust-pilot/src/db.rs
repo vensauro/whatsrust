@@ -565,6 +565,21 @@ impl Db {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Chats last active in `(since_ts, until_ts]` that were not triaged since and where the owner
+    /// did not have the last word, newest first.
+    pub fn missed_chats(&self, since_ts: i64, until_ts: i64) -> Result<Vec<ChatRow>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {CHAT_COLUMNS} FROM chats
+             WHERE last_message_at > ?1 AND last_message_at <= ?2
+               AND (last_triaged_ts IS NULL OR last_triaged_ts < last_message_at)
+               AND NOT COALESCE((SELECT m.from_me FROM messages m WHERE m.chat_jid = chats.chat_jid
+                                 ORDER BY m.timestamp DESC, m.rowid DESC LIMIT 1), 1)
+             ORDER BY last_message_at DESC"
+        ))?;
+        let rows = stmt.query_map(params![since_ts, until_ts], chat_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// Set (or clear, with `None`) a chat's project. Clearing also clears the source, so the
     /// classifier may assign it again.
     pub fn set_project(

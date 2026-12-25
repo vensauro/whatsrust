@@ -85,6 +85,7 @@ async fn async_main() -> Result<()> {
 
     // Daemon mode
     let _log_guards = init_daemon_logging();
+    exit_on_panic();
 
     info!("whatsrust v{}", env!("CARGO_PKG_VERSION"));
 
@@ -121,6 +122,8 @@ async fn async_main() -> Result<()> {
         health_port: api_port,
         backup_dir,
         send_burst,
+        // Off unless asked for: senders would see "read" for messages nobody has opened.
+        auto_mark_read: env_flag("WHATSRUST_AUTO_MARK_READ"),
         ..Default::default()
     };
 
@@ -1087,6 +1090,39 @@ fn init_daemon_logging() -> Vec<tracing_appender::non_blocking::WorkerGuard> {
     guards
 }
 
+/// Stop the daemon when any part of it panics, instead of running on half dead: a task that is
+/// gone leaves the bridge "Connected" but no longer handling messages. (Release builds already
+/// abort on panic.) The autostart watcher then starts it again and tells the owner.
+///
+/// The panic goes to `crash.log` in `WHATSRUST_LOG_DIR`, written directly because the normal log
+/// is written in the background and could miss it.
+fn exit_on_panic() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        default_hook(panic);
+        if let Some(dir) = std::env::var_os("WHATSRUST_LOG_DIR").filter(|d| !d.is_empty()) {
+            use std::io::Write;
+            let file = std::fs::create_dir_all(&dir).and_then(|()| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(Path::new(&dir).join("crash.log"))
+            });
+            if let Ok(mut file) = file {
+                let _ = writeln!(
+                    file,
+                    "{} whatsrust {panic}\n{}",
+                    chrono::Utc::now().to_rfc3339(),
+                    std::backtrace::Backtrace::force_capture()
+                );
+            }
+        }
+        std::process::exit(PANIC_EXIT_CODE);
+    }));
+}
+
+const PANIC_EXIT_CODE: i32 = 70;
+
 /// Print lines on a dedicated thread. A console that stops taking output (see
 /// [`init_daemon_logging`]) blocks only that thread; when its small buffer is full, further
 /// lines are dropped and the caller never waits.
@@ -1610,6 +1646,18 @@ async fn cli_main(args: &[String]) -> Result<()> {
     }
 }
 
+/// Whether an environment variable is set to a "yes" value.
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| is_yes(&v))
+}
+
+fn is_yes(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
 /// First 40 characters of a quoted text. Counts characters, not bytes: slicing at a byte offset
 /// panics inside an accented letter or emoji.
 fn quote_preview(text: &str) -> String {
@@ -1787,6 +1835,38 @@ mod cli_tests {
         let (from_me, sender_jid) = parse_cli_react_args(&args).unwrap();
         assert!(!from_me);
         assert_eq!(sender_jid.as_deref(), Some("alice@s.whatsapp.net"));
+    }
+
+    #[test]
+    fn test_is_yes() {
+        assert!(["1", "true", "YES", " on "].iter().all(|v| is_yes(v)));
+        assert!(["", "0", "false", "no", "off"].iter().all(|v| !is_yes(v)));
+    }
+
+    /// Run by `test_panic_in_a_task_is_logged_and_exits` in a process of its own.
+    #[test]
+    #[ignore]
+    fn panic_child() {
+        exit_on_panic();
+        // Nobody waits for this thread, as with a detached task.
+        std::thread::spawn(|| panic!("boom"));
+        std::thread::sleep(Duration::from_secs(20));
+    }
+
+    #[test]
+    fn test_panic_in_a_task_is_logged_and_exits() {
+        let dir = std::env::temp_dir().join(format!("whatsrust-panic-test-{}", std::process::id()));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cli_tests::panic_child", "--ignored"])
+            .env("WHATSRUST_LOG_DIR", &dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(PANIC_EXIT_CODE));
+        let log = std::fs::read_to_string(dir.join("crash.log")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(log.contains("boom"), "{log}");
     }
 
     #[test]

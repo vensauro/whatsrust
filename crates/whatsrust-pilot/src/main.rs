@@ -86,8 +86,30 @@ fn init_logging() -> Vec<tracing_appender::non_blocking::WorkerGuard> {
     guards
 }
 
+/// Stop the pilot when any thread panics: without its triage, commands or jobs thread it would
+/// look fine and do nothing. The panic goes to `crash.log` in `WHATSRUST_LOG_DIR`, written
+/// directly because the normal log is written in the background and could miss it.
+fn exit_on_panic() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        default_hook(panic);
+        if let Some(dir) = std::env::var_os("WHATSRUST_LOG_DIR").filter(|d| !d.is_empty()) {
+            use std::io::Write;
+            let file = std::fs::create_dir_all(&dir).and_then(|()| {
+                std::fs::OpenOptions::new().create(true).append(true).open(PathBuf::from(&dir).join("crash.log"))
+            });
+            if let Ok(mut file) = file {
+                let trace = std::backtrace::Backtrace::force_capture();
+                let _ = writeln!(file, "{} UTC whatsrust-pilot {panic}\n{trace}", format_ts(now_secs()));
+            }
+        }
+        std::process::exit(70);
+    }));
+}
+
 fn real_main() -> Result<()> {
     let _log_guards = init_logging();
+    exit_on_panic();
 
     let mut args = std::env::args().skip(1);
     let mut config_path =
@@ -367,5 +389,36 @@ fn one_line(s: &str, max: usize) -> String {
         flat
     } else {
         format!("{}…", flat.chars().take(max).collect::<String>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    /// Run by `panic_in_a_thread_is_logged_and_exits` in a process of its own.
+    #[test]
+    #[ignore]
+    fn panic_child() {
+        super::exit_on_panic();
+        std::thread::spawn(|| panic!("boom"));
+        std::thread::sleep(Duration::from_secs(20));
+    }
+
+    #[test]
+    fn panic_in_a_thread_is_logged_and_exits() {
+        let dir = std::env::temp_dir().join(format!("pilot-panic-test-{}", std::process::id()));
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::panic_child", "--ignored"])
+            .env("WHATSRUST_LOG_DIR", &dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(70));
+        let log = std::fs::read_to_string(dir.join("crash.log")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(log.contains("boom"), "{log}");
     }
 }
