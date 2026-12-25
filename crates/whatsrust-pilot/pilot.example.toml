@@ -48,11 +48,11 @@ max_daily_usd = 2.0        # enforced only when both prices are set
 # price_out_per_mtok = 2.50 # USD per million completion tokens
 timeout_secs = 120
 
-# Who may send commands (/resume, /ask, /fix, ...). Everyone else is context only.
+# Who may send commands (/resume, /ask, /pr, ...). Everyone else is context only.
 [[senders]]
 jid = "5500000000000@s.whatsapp.net"
 name = "me"
-allow = ["resume", "digest", "draft", "ask", "fix", "tag", "jobs", "cancel"]
+allow = ["resume", "digest", "draft", "ask", "pr", "tag", "jobs", "cancel"]
 
 # [[projects]]
 # id = "whatsrust"
@@ -64,14 +64,22 @@ allow = ["resume", "digest", "draft", "ask", "fix", "tag", "jobs", "cancel"]
 # labels = ["Dev"]
 # keywords = ["whatsrust", "bridge"]
 # automation = 1                  # 0 store only, 1 summary+tag, 2 +drafts, 3 +read-only agent answers
-# agent = "codex"                # agent for /ask (read-only answers) and /fix
-# /fix: the agent edits a new branch pilot/<job>-<slug> from origin/<base>; the pilot runs
+# agent = "codex"                # agent for /ask (read-only answers) and /pr
+# /pr: the agent edits a new branch pilot/<job>-<slug> from origin/<base>; the pilot runs
 # test_command, commits, pushes the branch and opens a PR with gh (a draft if tests fail).
 # Uses your own git and gh logins. Never pushes to the base branch, never merges.
 # pr = { enabled = true, base = "main", test_command = "cargo test -p whatsrust-pilot" }
-# repos = ["backend", "frontend"]  # project of several git repos inside workdir (no /fix then)
+# repos = ["backend", "frontend"]  # project of several git repos inside workdir (no /pr then)
 # wsl = true                       # workdir = '\\wsl.localhost\Ubuntu\home\me\app': /ask runs inside WSL
 # link = ["node_modules", ".env"]  # WSL only: symlinked from your copy into each job (real credentials!)
+
+# Folders where you can ask on WhatsApp to create, read and change files, and where /do lets an
+# agent work with no branch or pull request. requests.files_dir is always open. A folder that
+# holds pilot.toml or pilot.db is refused. Old versions of changed files go to trash/.
+# [[folders]]
+# id = "notes"
+# path = "C:/Users/me/Documents/notes"
+# agent = "codex"      # for /do; default: the first project's agent
 
 # Contacts and groups you trust: each request in them is routed to one of `projects` (per
 # request, not per chat) and answered by that project's agent, as a draft you approve.
@@ -97,7 +105,7 @@ allow = ["resume", "digest", "draft", "ask", "fix", "tag", "jobs", "cancel"]
 #
 # [[agents]]
 # id = "agy"          # Antigravity: headless it cannot run shell commands, so /ask often
-# kind = "agy"        # stops early, and /fix can only edit files. Prefer claude or codex.
+# kind = "agy"        # stops early, and /pr can only edit files. Prefer claude or codex.
 # model = "gemini-3.5-flash"
 # full_access = true  # opt-in: /ask without permission checks (agy/claude --dangerously-skip-permissions,
 #                     # codex --dangerously-bypass-approvals-and-sandbox) so it can run commands.
@@ -107,5 +115,5 @@ allow = ["resume", "digest", "draft", "ask", "fix", "tag", "jobs", "cancel"]
 # worktree_dir = "C:/pilot-jobs"   # default: <temp>/whatsrust-pilot-jobs; must be outside every project
 # max_concurrent = 2
 # ask_timeout_secs = 600
-# fix_timeout_secs = 1800          # agent run and tests of a /fix job; one /fix per project at a time
+# fix_timeout_secs = 1800          # agent run and tests of a /pr job, or a /do job
 # wsl_worktree_dir = "/tmp/whatsrust-pilot-jobs"   # job worktrees of wsl projects, inside the distro

@@ -9,10 +9,11 @@ through the daemon's REST API and adds:
   things up in your chats and writes messages for you.
 - **Drafts**: suggested replies you approve with an *ok* on WhatsApp or in the web UI. Nothing
   goes to a contact without your approval.
-- **WhatsApp commands**: `/resume`, `/digest`, `/ask`, `/fix`... sent from your own WhatsApp,
+- **WhatsApp commands**: `/resume`, `/digest`, `/ask`, `/pr`... sent from your own WhatsApp,
   answered in your own chat ("Message yourself").
 - **Agent jobs**: `/ask` runs a coding agent read-only on a project and returns its answer;
-  `/fix` lets it change the code on a new branch and opens a pull request.
+  `/pr` lets it change the code on a new branch and opens a pull request; `/do` lets it work
+  right in a folder.
 - **Web UI** on `http://127.0.0.1:7280`: inbox by project, chat view, digest, jobs, LLM usage,
   audit log and settings.
 
@@ -68,7 +69,7 @@ signed in to Windows.
 settings and WhatsApp login. Run `on` again after updating the code. Turn it off before using
 `run.ps1` by hand: otherwise it starts again within 5 minutes after you press Ctrl+C.
 
-### Agents (for `/ask` and `/fix`)
+### Agents (for `/ask`, `/pr` and `/do`)
 
 Agents are the vendors' own command-line tools, installed and logged in by you:
 
@@ -92,10 +93,10 @@ id = "shop"
 name = "Shop"
 workdir = "C:/code/shop"   # a git repository
 agent = "claude"
-pr = { enabled = true, base = "main", test_command = "npm test" }   # only for /fix
+pr = { enabled = true, base = "main", test_command = "npm test" }   # only for /pr
 ```
 
-`/fix` also needs `git` with push access to `origin` and the GitHub CLI (`gh auth login`).
+`/pr` also needs `git` with push access to `origin` and the GitHub CLI (`gh auth login`).
 
 ## Talking to it
 
@@ -143,6 +144,31 @@ itself: check the chat first.
 
 Turn it off, or keep only the drafts you ask for, under `[assistant]` in `pilot.toml` or in Settings.
 
+## Files and folders
+
+In your own chat you can also ask for files: "create the folder ana in entregas with a note about the
+banner", "what does notes/prices.txt say?", "delete the old draft". It works only in open folders:
+`requests.files_dir` (`entregas`) and those you add in Settings or as `[[folders]]`:
+
+```toml
+[[folders]]
+id = "notes"
+path = "C:/Users/me/Documents/notes"
+# agent = "codex"      # for /do; default: the first project's agent
+```
+
+- Listing, reading, and creating folders and new text files happen at once. Replacing, adding to,
+  moving or deleting something, and creating a program or script, are shown to you first: *ok* does
+  it, *no* drops it. A file that changed in the meantime is left alone.
+- What is replaced or deleted is kept in `trash` next to `pilot.toml`. Empty it when you like.
+- Only text can be read, up to 2 MB; what is read goes to the LLM. Hidden files (`.env`), keys and
+  links out of the folder are refused, and so is a folder that holds the pilot's own files.
+- For larger tasks, `/do <folder> <task>` lets an agent work right in the folder. You can also ask in
+  plain words; then it waits for your *ok*. The result lists the files that changed, checked by the
+  pilot itself. There is no copy and no undo. The agent never gets `full_access` here: claude and agy
+  can only edit files, codex runs in its sandbox and may read files elsewhere on this computer.
+  Hidden files are off limits by instruction only.
+
 ## Commands
 
 Send them from your own WhatsApp, in any chat. Replies come to your own chat.
@@ -159,14 +185,15 @@ Send them from your own WhatsApp, in any chat. Replies come to your own chat.
 | `/tag <chat> <project\|none>` | set a chat's project; in a chat: `/tag <project>` |
 | `/ask <project> <question>` | read-only agent answer; in a chat the answer is also saved as a draft |
 | `/ask #<job> <question>` | follow up on an answer |
-| `/fix <project> <change>` | agent changes the code on a new branch and opens a PR |
+| `/pr <project> <change>` | agent changes the code on a new branch and opens a PR (was `/fix`, which still works) |
+| `/do <folder> <task>`, `/do` | agent works right in an open folder, no branch or PR; list the folders (owner only) |
 | `/jobs`, `/cancel <job>` | recent jobs; stop one |
 | `/help` | the list |
 
 Other people can run commands only if they are listed in `[[senders]]` with the commands
 they may use in `allow`. Messages from anyone else are never treated as commands.
 
-The same actions (ask, fix, drafts, project tags, recap) are available in the web UI.
+The same actions (ask, pr, do, drafts, project tags, recap) are available in the web UI.
 
 ## Automation levels
 
@@ -202,7 +229,7 @@ projects = ["trilhai", "iflowlab"]
 
 A project can span several repositories: set `workdir` to their parent folder and list them
 in `repos = ["backend", "frontend"]`. Each job then gets a folder with one worktree per repo
-(`/fix` is not available for such projects).
+(`/pr` is not available for such projects).
 
 ### Projects in WSL
 
@@ -229,7 +256,7 @@ agent = "claude"
 ```
 
 A linked `.env` gives the agent your real credentials: with `full_access` it will use them
-(databases, APIs). Prefer a `.env` with a read-only database user. `/fix` does not run in
+(databases, APIs). Prefer a `.env` with a read-only database user. `/pr` does not run in
 WSL yet.
 
 ### Full access (opt-in)
@@ -249,13 +276,13 @@ agent.
 
 ## How jobs run
 
-- Every job runs in a throwaway `git worktree` under `jobs.worktree_dir`, never in your
-  checkout. `/ask` worktrees are detached at `HEAD`; the agent has read-only access.
-- `/fix` creates `pilot/<job>-<slug>` from `origin/<base>`, lets the agent edit it with
+- `/ask` and `/pr` jobs run in a throwaway `git worktree` under `jobs.worktree_dir`, never in your
+  checkout; `/do` works right in the folder. `/ask` worktrees are detached at `HEAD`; the agent has read-only access.
+- `/pr` creates `pilot/<job>-<slug>` from `origin/<base>`, lets the agent edit it with
   access to the files and to `test_command` only, runs `test_command`, commits, pushes the
   branch and runs `gh pr create`. If the tests fail the PR is a draft. The pilot never
   pushes to the base branch and never merges.
-- At most `jobs.max_concurrent` jobs run at once, and one `/fix` per project. A job waiting
+- At most `jobs.max_concurrent` jobs run at once, one `/pr` per project and one `/do` per folder. A job waiting
   more than 10 minutes is flagged in the UI.
 - A failed or cancelled job can be retried from its page; the copy uses the project's
   current agent.
@@ -268,7 +295,7 @@ a variable holding a token and open the UI once with `/?token=<token>`; it then 
 cookie. The UI rejects requests with a foreign
 `Host` header (DNS rebinding) and POSTs without its own header (CSRF).
 
-**Settings** edits projects, senders, agents and the `[llm]`, `[triage]`, `[assistant]`, `[morning]`, `[requests]` and `[jobs]`
+**Settings** edits projects, folders, senders, agents and the `[llm]`, `[triage]`, `[assistant]`, `[morning]`, `[requests]` and `[jobs]`
 sections, saving to `pilot.toml` with comments kept. A change is validated before it is
 written. `[pilot]` and agent `command` lines can only be changed in the file.
 
@@ -280,7 +307,7 @@ failed to send in the last 24 hours.
 
 - Contact messages are untrusted text. Prompts mark them as such, and agents only run for
   you or allowlisted senders.
-- `/ask` agents have read-only tools, unless the agent has `full_access` (see above); `/fix`
+- `/ask` agents have read-only tools, unless the agent has `full_access` (see above); `/pr`
   agents can edit files and run only the test command, inside the job's worktree. Web access
   is disabled for Claude.
 - API keys come from the environment or `.env`, never from `pilot.toml`. The UI never shows

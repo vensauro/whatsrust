@@ -41,10 +41,10 @@ const AUTO_QUESTION: &str = "Answer the latest question the contact asked in thi
 
 // ---- queueing ------------------------------------------------------------------------
 
-/// An `/ask` or `/fix` request.
+/// An `/ask`, `/pr` or `/do` request. The database kind of `/pr` jobs is `fix`, its old name.
 #[derive(Debug, Clone, Copy)]
 pub struct Request<'a> {
-    /// Project id; ignored for a follow-up.
+    /// Project id (folder id for `/do`); ignored for a follow-up.
     pub project: Option<&'a str>,
     pub question: &'a str,
     /// Chat the question is about: context for the agent, and where the answer is drafted.
@@ -71,7 +71,7 @@ pub fn enqueue_ask(db: &mut Db, cfg: &Config, req: &Request<'_>) -> Result<i64> 
         Some(pid) => {
             let p = db.job(pid)?.with_context(|| format!("there is no job #{pid}"))?;
             if p.kind != "ask" {
-                bail!("job #{pid} is a /{} job; only /ask answers can be followed up", p.kind);
+                bail!("job #{pid} is a /{} job; only /ask answers can be followed up", command_name(&p.kind));
             }
             if matches!(p.status.as_str(), "queued" | "running") {
                 bail!("job #{pid} has not finished yet");
@@ -103,12 +103,12 @@ pub fn enqueue_ask(db: &mut Db, cfg: &Config, req: &Request<'_>) -> Result<i64> 
     })
 }
 
-/// Queue a `/fix` job: `req.question` is the task. The project needs an agent and
+/// Queue a `/pr` job: `req.question` is the task. The project needs an agent and
 /// `pr.enabled`. Fix jobs have no follow-ups: a new request starts a new branch.
 pub fn enqueue_fix(db: &mut Db, cfg: &Config, req: &Request<'_>) -> Result<i64> {
     let Request { project, question: task, chat_jid, requested_by, notify_jid, parent } = *req;
     if parent.is_some() {
-        bail!("fix jobs cannot be followed up; describe the whole change in a new /fix");
+        bail!("/pr jobs cannot be followed up; describe the whole change in a new /pr");
     }
     let task = task.trim();
     if task.is_empty() {
@@ -121,7 +121,7 @@ pub fn enqueue_fix(db: &mut Db, cfg: &Config, req: &Request<'_>) -> Result<i64> 
     let p = cfg.project(id).with_context(|| format!("unknown project {id:?}"))?;
     let agent = p.agent.clone().with_context(|| format!("project {id:?} has no agent configured"))?;
     if !p.pr.enabled {
-        bail!("project {id:?} does not allow fix jobs (set pr = {{ enabled = true }} in pilot.toml)");
+        bail!("project {id:?} does not allow /pr jobs (set pr = {{ enabled = true }} in pilot.toml)");
     }
     if cfg.agents.iter().all(|a| a.id != agent) {
         bail!("agent {agent:?} is not configured anymore");
@@ -158,10 +158,20 @@ pub fn retry(db: &mut Db, cfg: &Config, id: i64, requested_by: &str) -> Result<i
     };
     let new_id = match job.kind.as_str() {
         "fix" => enqueue_fix(db, cfg, &req)?,
+        "do" => crate::folders::enqueue(db, cfg, &req)?,
         _ => enqueue_ask(db, cfg, &req)?,
     };
     db.add_job_event(new_id, "info", &format!("retry of job #{id}"))?;
     Ok(new_id)
+}
+
+/// The command behind a job kind.
+pub fn command_name(kind: &str) -> &str {
+    if kind == "fix" {
+        "pr"
+    } else {
+        kind
+    }
 }
 
 /// Automation 3: queue an agent answer for a question in `chat_jid`, unless the project is
@@ -242,6 +252,10 @@ pub fn spawn_runner(cfg: ConfigHandle, client: Option<DaemonClient>) -> Result<(
     let mut db = Db::open(&cfg.current().pilot.db)?;
     for j in db.fail_interrupted_jobs()? {
         warn!(job = j.id, "job was interrupted by a restart");
+        // A /do job works in the owner's own folder: nothing to clean up, nothing to delete.
+        if j.kind == "do" {
+            continue;
+        }
         if let (Some(wt), Some(p)) = (&j.worktree, cfg.current().project(&j.project_id)) {
             if j.kind == "fix" {
                 remove_worktree(&p.workdir, Path::new(wt));
@@ -291,13 +305,11 @@ pub fn run_job(handle: &ConfigHandle, job: JobRow, outbox: Option<&dyn Outbox>) 
     info!(job = job.id, project = %job.project_id, agent = %job.agent_id, "job started");
     db.add_job_event(job.id, "info", &format!("started: {} on {}", job.agent_id, job.project_id))?;
 
-    let (status, mut outcome) = if job.kind == "fix" {
-        match crate::fix::run(&cfg, &mut db, &job) {
-            Ok(r) => r,
-            Err(e) => ("failed", JobOutcome { error: Some(format!("{e:#}")), ..Default::default() }),
-        }
-    } else {
-        ask_outcome(&cfg, &job, execute(&cfg, &mut db, &job))
+    let failed = |e: anyhow::Error| ("failed", JobOutcome { error: Some(format!("{e:#}")), ..Default::default() });
+    let (status, mut outcome) = match job.kind.as_str() {
+        "fix" => crate::fix::run(&cfg, &mut db, &job).unwrap_or_else(failed),
+        "do" => crate::folders::run(&cfg, &mut db, &job).unwrap_or_else(failed),
+        _ => ask_outcome(&cfg, &job, execute(&cfg, &mut db, &job)),
     };
 
     // The answer becomes the chat's draft; the owner still approves it before it is sent.
@@ -801,7 +813,7 @@ fn build_prompt(cfg: &Config, db: &Db, job: &JobRow, project: &Project, commit: 
 }
 
 fn notification(cfg: &Config, db: &Db, job: &JobRow, status: &str, out: &JobOutcome) -> Result<String> {
-    let head = format!("🤖 /{} #{} · {} · {}", job.kind, job.id, job.project_id, job.agent_id);
+    let head = format!("🤖 /{} #{} · {} · {}", command_name(&job.kind), job.id, job.project_id, job.agent_id);
     let link = format!("http://{}/#/job/{}", cfg.pilot.bind, job.id);
     Ok(match status {
         "done" if job.kind == "fix" => {
@@ -841,8 +853,14 @@ fn notification(cfg: &Config, db: &Db, job: &JobRow, status: &str, out: &JobOutc
                     chat.replace('@', "%40")
                 ));
             }
-            t.push_str(&format!("\n\nFollow up: /ask #{} <question>", job.id));
+            if job.kind == "ask" {
+                t.push_str(&format!("\n\nFollow up: /ask #{} <question>", job.id));
+            }
             t
+        }
+        // A /do may have changed files before it stopped: say which.
+        "cancelled" if job.kind == "do" => {
+            format!("{head}\n\nStopped: {}", out.error.as_deref().unwrap_or("cancelled"))
         }
         "cancelled" => format!("{head}\n\nCancelled."),
         _ => format!(

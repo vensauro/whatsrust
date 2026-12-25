@@ -309,7 +309,7 @@ impl Web {
                 };
                 let jobs: Vec<Value> =
                     db.jobs(jid.as_deref(), 100)?.iter().map(|j| job_json(&db, &cfg, j)).collect::<Result<_>>()?;
-                Response::ok(json!({ "jobs": jobs, "projects": agent_projects(&cfg) }))
+                Response::ok(json!({ "jobs": jobs, "projects": agent_projects(&cfg), "folders": folders_json(&cfg) }))
             }
             ("GET", "/api/job") => {
                 let db = self.db(&cfg)?;
@@ -371,6 +371,21 @@ impl Web {
                     parent: None,
                 };
                 match crate::jobs::enqueue_fix(&mut db, &cfg, &request) {
+                    Ok(id) => Response::ok(json!({ "ok": true, "id": id })),
+                    Err(e) => Response::error(400, format!("{e:#}")),
+                }
+            }
+            ("POST", "/api/job/do") => {
+                let body = json_body(req)?;
+                let request = JobRequest {
+                    project: body.get("folder").and_then(Value::as_str),
+                    question: body.get("task").and_then(Value::as_str).unwrap_or(""),
+                    chat_jid: None,
+                    requested_by: "ui",
+                    notify_jid: None,
+                    parent: None,
+                };
+                match crate::folders::enqueue(&mut self.db(&cfg)?, &cfg, &request) {
                     Ok(id) => Response::ok(json!({ "ok": true, "id": id })),
                     Err(e) => Response::error(400, format!("{e:#}")),
                 }
@@ -626,7 +641,11 @@ fn job_json(db: &Db, cfg: &Config, j: &crate::db::JobRow) -> Result<Value> {
     Ok(json!({
         "id": j.id,
         "kind": j.kind,
-        "project": project_json(cfg, &j.project_id),
+        "command": crate::jobs::command_name(&j.kind),
+        "project": match j.kind.as_str() {
+            "do" => json!({ "id": j.project_id, "name": j.project_id }),
+            _ => project_json(cfg, &j.project_id),
+        },
         "agent": j.agent_id,
         "chat_jid": j.chat_jid,
         "chat_name": chat_name,
@@ -647,6 +666,20 @@ fn job_json(db: &Db, cfg: &Config, j: &crate::db::JobRow) -> Result<Value> {
         "pr_url": j.pr_url,
         "test_status": j.test_status,
     }))
+}
+
+/// The open folders; `own` ones are entries of `[[folders]]`, the other is `requests.files_dir`.
+fn folders_json(cfg: &Config) -> Value {
+    let one = |f: &crate::config::Folder| {
+        json!({
+            "id": f.id,
+            "path": f.path.display().to_string(),
+            "agent": f.agent,
+            "runs": cfg.folder_agent(f),
+            "own": cfg.folders.iter().any(|o| o.id == f.id),
+        })
+    };
+    Value::Array(cfg.open_folders().iter().map(one).collect())
 }
 
 /// Projects that can run agent jobs (they have an agent); `fix` when they may open PRs.
@@ -880,6 +913,8 @@ pub fn settings_json(cfg: &Config, handle: &ConfigHandle) -> Value {
             "test_command": p.pr.test_command,
             "brief": p.brief.as_ref().map(|b| b.display().to_string()),
         })).collect::<Vec<_>>(),
+        "folders": folders_json(cfg),
+        "trash_dir": cfg.trash_dir().display().to_string(),
         "senders": cfg.senders.iter().map(|s| json!({ "jid": s.jid, "name": s.name, "allow": s.allow })).collect::<Vec<_>>(),
         "agents": cfg.agents.iter().map(|a| json!({
             "id": a.id, "kind": a.kind, "model": a.model, "timeout_secs": a.timeout_secs,

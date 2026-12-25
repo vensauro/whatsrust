@@ -14,7 +14,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 /// Commands a sender can be allowed to run.
-pub const COMMANDS: &[&str] = &["resume", "digest", "draft", "ask", "fix", "tag", "jobs", "cancel"];
+pub const COMMANDS: &[&str] = &["resume", "digest", "draft", "ask", "pr", "tag", "jobs", "cancel"];
 
 /// Agent adapters the pilot knows how to drive.
 pub const AGENT_KINDS: &[&str] = &["claude", "codex", "agy", "generic"];
@@ -33,6 +33,9 @@ pub struct Config {
     pub senders: Vec<Sender>,
     #[serde(default)]
     pub projects: Vec<Project>,
+    /// Folders open to the assistant's file tools and to `/do`, besides `requests.files_dir`.
+    #[serde(default)]
+    pub folders: Vec<Folder>,
     #[serde(default)]
     pub agents: Vec<Agent>,
     /// Contacts and groups the pilot acts on by itself: each request is routed to one of
@@ -245,7 +248,7 @@ pub struct Project {
     /// 0 = store only, 1 = tag + summary, 2 = + drafts, 3 = + read-only agent answers.
     #[serde(default = "default_automation")]
     pub automation: u8,
-    /// Agent id used for `/ask` and `/fix`.
+    /// Agent id used for `/ask` and `/pr`.
     #[serde(default)]
     pub agent: Option<String>,
     #[serde(default)]
@@ -294,6 +297,19 @@ pub struct Agent {
     pub full_access: bool,
 }
 
+/// A folder of the owner where the assistant can list, read and create files, and an agent can
+/// work with `/do`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Folder {
+    pub id: String,
+    /// Relative paths start at the config file's folder.
+    pub path: PathBuf,
+    /// Agent for `/do`; default: the agent of the first project that is not in WSL.
+    #[serde(default)]
+    pub agent: Option<String>,
+}
+
 /// A contact or group the owner trusts: the pilot routes each request in it to one of
 /// `projects` and queues an agent answer, saved as a draft (never sent by itself).
 #[derive(Debug, Clone, Deserialize)]
@@ -312,7 +328,7 @@ pub struct Trusted {
     pub notify: bool,
 }
 
-/// Agent jobs (`/ask`, `/fix`): where their throwaway git worktrees live and how many run at once.
+/// Agent jobs (`/ask`, `/pr`, `/do`): where their throwaway git worktrees live and how many run at once.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobsSection {
@@ -326,7 +342,7 @@ pub struct JobsSection {
     /// Time limit of a read-only `/ask` job (also capped by the agent's `timeout_secs`).
     #[serde(default = "default_ask_timeout")]
     pub ask_timeout_secs: u64,
-    /// Time limit of a write `/fix` job, agent run and tests together (also capped by the
+    /// Time limit of a `/pr` or `/do` job, agent run and tests together (also capped by the
     /// agent's `timeout_secs`).
     #[serde(default = "default_fix_timeout")]
     pub fix_timeout_secs: u64,
@@ -503,6 +519,9 @@ fn default_max_daily_usd() -> f64 {
 fn default_automation() -> u8 {
     1
 }
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
 fn default_base_branch() -> String {
     "main".into()
 }
@@ -525,6 +544,9 @@ impl Config {
         if cfg.requests.files_dir.is_relative() {
             cfg.requests.files_dir = base.join(&cfg.requests.files_dir);
         }
+        for f in cfg.folders.iter_mut().filter(|f| f.path.is_relative()) {
+            f.path = base.join(&f.path);
+        }
         if let Some(dir) = cfg.jobs.worktree_dir.as_mut().filter(|d| d.is_relative()) {
             *dir = base.join(&*dir);
         }
@@ -535,7 +557,11 @@ impl Config {
 
     /// Parse and run the checks that don't touch the filesystem.
     pub fn parse(raw: &str) -> Result<Self> {
-        let cfg: Config = toml::from_str(raw)?;
+        let mut cfg: Config = toml::from_str(raw)?;
+        // The old name of /pr.
+        for command in cfg.senders.iter_mut().flat_map(|s| s.allow.iter_mut()).filter(|c| *c == "fix") {
+            *command = "pr".into();
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -641,9 +667,22 @@ impl Config {
             }
         }
 
+        let mut folder_ids = HashSet::new();
+        for f in &self.folders {
+            if !valid_id(&f.id) {
+                errors.push(format!("folders: id {:?} must be non-empty and use only a-z, 0-9, - or _", f.id));
+            }
+            if !folder_ids.insert(f.id.to_ascii_lowercase()) {
+                errors.push(format!("folders: duplicate id {:?}", f.id));
+            }
+            if let Some(agent) = f.agent.as_deref().filter(|a| !agent_ids.contains(a)) {
+                errors.push(format!("folders {:?}: agent {agent:?} is not defined in [[agents]]", f.id));
+            }
+        }
+
         let mut project_ids = HashSet::new();
         for p in &self.projects {
-            if p.id.is_empty() || !p.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            if !valid_id(&p.id) {
                 errors.push(format!("projects: id {:?} must be non-empty and use only a-z, 0-9, - or _", p.id));
             }
             if !project_ids.insert(p.id.as_str()) {
@@ -711,7 +750,7 @@ impl Config {
                     ));
                 }
                 if p.pr.enabled {
-                    errors.push(format!("projects {:?}: pr.enabled (/fix) is not supported with wsl yet", p.id));
+                    errors.push(format!("projects {:?}: pr.enabled (/pr) is not supported with wsl yet", p.id));
                 }
             }
         }
@@ -751,6 +790,17 @@ impl Config {
 
     fn validate_paths(&self) -> Result<()> {
         let mut errors = Vec::new();
+        for f in &self.folders {
+            if !f.path.is_dir() {
+                errors.push(format!("folders {:?}: {} does not exist", f.id, f.path.display()));
+            } else if crate::folders::holds_pilot(self, &f.path) {
+                errors.push(format!(
+                    "folders {:?}: {} holds the pilot's own files (pilot.toml or pilot.db); pick a folder inside it",
+                    f.id,
+                    f.path.display()
+                ));
+            }
+        }
         for p in &self.projects {
             if !p.workdir.is_dir() {
                 errors.push(format!("projects {:?}: workdir {} does not exist", p.id, p.workdir.display()));
@@ -849,6 +899,29 @@ impl Config {
 
     pub fn project(&self, id: &str) -> Option<&Project> {
         self.projects.iter().find(|p| p.id == id)
+    }
+
+    /// The folders the pilot may work in: `[[folders]]` and the one with files to send.
+    pub fn open_folders(&self) -> Vec<Folder> {
+        let mut out = self.folders.clone();
+        let files = &self.requests.files_dir;
+        let name = files.file_name().and_then(|n| n.to_str()).filter(|n| valid_id(n)).unwrap_or("files");
+        let taken = out.iter().any(|f| f.id.eq_ignore_ascii_case(name) || f.path == *files);
+        if !taken && !crate::folders::holds_pilot(self, files) {
+            out.push(Folder { id: name.to_string(), path: files.clone(), agent: None });
+        }
+        out
+    }
+
+    /// The agent `/do` uses in `folder`.
+    pub fn folder_agent(&self, folder: &Folder) -> Option<String> {
+        let of_project = || self.projects.iter().filter(|p| !p.wsl).find_map(|p| p.agent.clone());
+        folder.agent.clone().or_else(of_project).or_else(|| self.agents.first().map(|a| a.id.clone()))
+    }
+
+    /// Where replaced and deleted files are kept.
+    pub fn trash_dir(&self) -> PathBuf {
+        self.base_dir.join("trash")
     }
 
     /// The project that lists this chat in `chats`, if any.

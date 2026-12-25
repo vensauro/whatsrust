@@ -523,15 +523,17 @@ function askInput(key, placeholder) {
   }, state.asks[key] || "");
 }
 
-// kind "ask": read-only question; "fix": the agent changes the code and opens a pull request.
+// kind "ask": read-only question; "fix": the agent changes the code and opens a pull request;
+// "do": the agent works right in a folder.
 async function submitAsk(key, body, btn, kind = "ask") {
   const text = (state.asks[key] || "").trim();
   if (!text) return;
-  if (kind === "fix" && !confirm("Start a fix job? The agent will change the code on a new branch, push it and open a pull request for you to review. Nothing is merged.")) return;
+  if (kind === "fix" && !confirm("Open a pull request? The agent will change the code on a new branch, push it and open a pull request for you to review. Nothing is merged.")) return;
+  if (kind === "do" && !confirm(`Start? The agent will change files right in ${body.folder}, with no branch or pull request. There is no undo.`)) return;
   btn.disabled = true;
   try {
-    const r = kind === "fix"
-      ? await api("/api/job/fix", { ...body, task: text })
+    const r = kind !== "ask"
+      ? await api("/api/job/" + kind, { ...body, task: text })
       : await api("/api/job/ask", { ...body, question: text });
     state.asks[key] = "";
     location.hash = `#/job/${r.id}`;
@@ -560,7 +562,7 @@ function askBox(data) {
             { class: "controls" },
             h("button", { class: "btn", onclick: (e) => submitAsk(key, { jid: c.jid, project: c.project_id }, e.target) }, "Ask"),
             data.fix
-              ? h("button", { class: "btn", title: "Change the code and open a pull request, with this chat as context", onclick: (e) => submitAsk(key, { jid: c.jid, project: c.project_id }, e.target, "fix") }, "Fix → PR")
+              ? h("button", { class: "btn", title: "Change the code and open a pull request, with this chat as context", onclick: (e) => submitAsk(key, { jid: c.jid, project: c.project_id }, e.target, "fix") }, "Open a PR")
               : null,
           ),
         ]
@@ -600,25 +602,46 @@ async function renderJobs() {
             { class: "controls" },
             h("button", { class: "btn", onclick: (e) => submitAsk(key, { project: state.askProject }, e.target) }, "Ask"),
             canFix
-              ? h("button", { class: "btn", title: `Change the code on a new branch from ${selected.base} and open a pull request`, onclick: (e) => submitAsk(key, { project: state.askProject }, e.target, "fix") }, "Fix → PR")
+              ? h("button", { class: "btn", title: `Change the code on a new branch from ${selected.base} and open a pull request`, onclick: (e) => submitAsk(key, { project: state.askProject }, e.target, "fix") }, "Open a PR")
               : null,
           ),
           h(
             "p",
             { class: "muted small" },
             canFix
-              ? `Ask: read-only answer. Fix → PR: the agent edits a fresh branch from ${selected.base}; the pilot runs the tests, pushes it and opens a pull request. Nothing is merged.`
-              : "Ask: read-only answer. Fix jobs need pr = { enabled = true } on the project in pilot.toml.",
+              ? `Ask: read-only answer. Open a PR: the agent edits a fresh branch from ${selected.base}; the pilot runs the tests, pushes it and opens a pull request. Nothing is merged.`
+              : "Ask: read-only answer. Pull requests need pr = { enabled = true } on the project in pilot.toml.",
           ),
         )
       : h("p", { class: "muted" }, "No project has an agent. Set agent = \"claude\" (or codex, agy) on a project in pilot.toml.");
+    const folders = d.folders.filter((f) => f.runs);
+    if (!folders.some((f) => f.id === state.doFolder)) state.doFolder = folders.length ? folders[0].id : null;
+    const doForm = folders.length
+      ? h(
+          "div",
+          { class: "keep-focus" },
+          h("h3", {}, "Work in a folder"),
+          h(
+            "div",
+            { class: "controls" },
+            h(
+              "select",
+              { onchange: (e) => { state.doFolder = e.target.value; renderJobs(); }, "aria-label": "Folder" },
+              folders.map((f) => h("option", { value: f.id, selected: f.id === state.doFolder }, `${f.id} · ${f.runs}`)),
+            ),
+          ),
+          askInput("do", "What to do there, e.g. put each client's notes in a folder of its own"),
+          h("div", { class: "controls" }, h("button", { class: "btn", onclick: (e) => submitAsk("do", { folder: state.doFolder }, e.target, "do") }, "Do it")),
+          h("p", { class: "muted small" }, `The agent changes files right in ${folders.find((f) => f.id === state.doFolder).path}: no branch, no pull request, no undo.`),
+        )
+      : null;
     const rows = d.jobs.map((j) =>
       h(
         "tr",
         {},
         h("td", {}, h("a", { href: `#/job/${j.id}` }, `#${j.id}`)),
         h("td", {}, jobStatus(j.status), stuck(j) ? h("span", { class: "warn small", title: "Queued for more than 10 minutes" }, " ⚠ waiting") : null),
-        h("td", {}, j.kind),
+        h("td", {}, "/" + j.command),
         h("td", {}, j.project.name),
         h("td", {}, j.agent),
         h(
@@ -637,11 +660,12 @@ async function renderJobs() {
         "div",
         { class: "page" },
         h("h2", {}, "Jobs"),
-        h("p", { class: "muted" }, "Coding agents working on your projects in throwaway copies of the code: questions answered read-only, fixes delivered as pull requests."),
+        h("p", { class: "muted" }, "Coding agents working on your projects in throwaway copies of the code: questions answered read-only, changes delivered as pull requests. In a folder they work on the real files."),
         form,
+        doForm,
         h("h3", {}, "Recent"),
         d.jobs.some(stuck)
-          ? h("div", { class: "warn-box" }, "Some jobs have been queued for more than 10 minutes. Jobs run one at a time (and one fix per project), so a long job holds the others; cancel it if it is stuck. If nothing is running, check that the pilot is up and look at its log.")
+          ? h("div", { class: "warn-box" }, "Some jobs have been queued for more than 10 minutes. Only a few run at the same time (and one /pr per project), so a long job holds the others; cancel it if it is stuck. If nothing is running, check that the pilot is up and look at its log.")
           : null,
         rows.length
           ? h("table", { class: "grid" }, h("tr", {}, ["", "Status", "Kind", "Project", "Agent", "Request", "Created", "Time"].map((t) => h("th", {}, t))), rows)
@@ -663,13 +687,14 @@ async function renderJob(id) {
       ? h("button", { class: "btn", onclick: async (e) => { e.target.disabled = true; await api("/api/job/cancel", { id: j.id }); renderJob(id); } }, "Cancel")
       : null;
     const fix = j.kind === "fix";
+    const work = fix || j.kind === "do";
     const TESTS = { passed: "passed", failed: "failed (the PR is a draft)", none: "no test command" };
     const pr = j.pr_url
       ? h("p", { class: "pr-link" }, "Pull request: ", h("a", { href: j.pr_url, target: "_blank", rel: "noopener noreferrer" }, j.pr_url), h("span", { class: "muted small" }, " · review it on GitHub; the pilot never merges."))
       : null;
     const answer = j.reply
       ? [
-          h("h3", {}, fix ? "What the agent did" : "Answer"),
+          h("h3", {}, work ? "What the agent did" : "Answer"),
           h("p", { class: "summary answer" }, j.reply),
           j.draft_id && j.chat_jid
             ? h("p", { class: "small" }, "Saved as a draft for ", h("a", { href: `#/chat/${encodeURIComponent(j.chat_jid)}` }, j.chat_name || j.chat_jid), " (not sent).")
@@ -677,7 +702,7 @@ async function renderJob(id) {
           j.notes ? [h("h3", {}, "Notes for you"), h("p", { class: "summary muted" }, j.notes)] : null,
         ]
       : null;
-    const followUp = !active && !fix
+    const followUp = !active && !work
       ? h(
           "div",
           { class: "keep-focus" },
@@ -691,10 +716,10 @@ async function renderJob(id) {
       h(
         "div",
         { class: "page" },
-        h("div", { class: "digest-head" }, h("h2", {}, `${fix ? "Fix" : "Question"} job #${j.id}`), jobStatus(j.status), cancel, retryButton(j)),
-        stuck(j) ? h("div", { class: "warn-box" }, "Queued for more than 10 minutes. Another job is probably running (one at a time, one fix per project); see the Jobs page.") : null,
+        h("div", { class: "digest-head" }, h("h2", {}, `Job #${j.id} · /${j.command}`), jobStatus(j.status), cancel, retryButton(j)),
+        stuck(j) ? h("div", { class: "warn-box" }, "Queued for more than 10 minutes. Another job is probably running (one /pr per project, one /do per folder); see the Jobs page.") : null,
         kv([
-          ["Project", j.project.name],
+          [j.kind === "do" ? "Folder" : "Project", j.project.name],
           ["Agent", j.agent],
           j.branch ? ["Branch", j.branch] : null,
           j.test_status ? ["Tests", TESTS[j.test_status] || j.test_status] : null,
@@ -704,7 +729,7 @@ async function renderJob(id) {
           ["Created", fmtTime(j.created_at)],
           ["Time", duration(j) || "—"],
         ]),
-        h("h3", {}, fix ? "Task" : "Question"),
+        h("h3", {}, work ? "Task" : "Question"),
         h("p", { class: "summary" }, j.question),
         pr,
         answer,
@@ -1086,11 +1111,20 @@ function projectForm(p, s) {
     h(
       "fieldset",
       { class: "sub" },
-      h("legend", {}, "Fix jobs (pull requests)"),
-      checkbox("pr.enabled", p?.pr, "Allow /fix: the agent works on a new branch and opens a PR"),
+      h("legend", {}, "Pull requests"),
+      checkbox("pr.enabled", p?.pr, "Allow /pr: the agent works on a new branch and opens a PR"),
       field("Base branch", textInput("pr.base", p?.pr_base || "main")),
       field("Test command", textInput("pr.test_command", p?.test_command, { placeholder: "cargo test" }), "Run before the PR; failing tests make it a draft."),
     ),
+  ]);
+}
+
+function folderForm(f, s) {
+  const agents = [["", "default"], ...s.agents.map((a) => [a.id, `${a.id} (${a.kind})`])];
+  return entryForm("folder", f ? f.id : null, "id", [
+    f ? null : field("Id", textInput("id", "", { placeholder: "short name, e.g. notes", required: true }), "What you call it on WhatsApp; cannot change later."),
+    field("Folder", textInput("path", f?.path, { placeholder: "C:/path/to/folder" }), "Must exist. Not one that holds the pilot's own files."),
+    field("Agent for /do", selectInput("agent", agents, f?.agent || "")),
   ]);
 }
 
@@ -1143,6 +1177,12 @@ async function renderSettings() {
         h("h3", {}, "Projects"),
         s.projects.map((p) => card(p.name, `${p.id} · automation ${p.automation}${p.agent ? " · " + p.agent : ""}${p.pr ? " · PRs" : ""}`, projectForm(p, s))),
         ro ? null : card("+ Add project", "", projectForm(null, s), !s.projects.length),
+        h("h3", {}, "Folders"),
+        h("p", { class: "muted small" }, "Where you can ask on WhatsApp to create, read and change files. New files are created at once; replacing, moving or deleting asks you first, and old versions go to ", h("code", {}, s.trash_dir), ". What it reads goes to the LLM."),
+        s.folders.map((f) => f.own
+          ? card(f.id, f.path, folderForm(f, s))
+          : card(f.id, f.path, h("p", { class: "muted small" }, "The folder with files to send. Always open; set by requests.files_dir in the file."))),
+        ro ? null : card("+ Add folder", "", folderForm(null, s)),
         h("h3", {}, "Who may send commands"),
         h("p", { class: "muted small" }, "You (the owner) can always run every command. Everyone else is context only unless listed here."),
         s.senders.map((x) => card(x.name || x.jid, x.allow.map((c) => "/" + c).join(" "), senderForm(x, s))),
@@ -1187,10 +1227,10 @@ async function renderSettings() {
           checkbox("enabled", s.requests.enabled, "Find what people ask me for in the conversations, and notice when it was delivered"),
         ])),
         h("h3", {}, "Agent jobs"),
-        card(`${s.jobs.max_concurrent} at a time`, `ask ${s.jobs.ask_timeout_secs}s · fix ${s.jobs.fix_timeout_secs}s`, sectionForm("jobs", [
+        card(`${s.jobs.max_concurrent} at a time`, `ask ${s.jobs.ask_timeout_secs}s · pr, do ${s.jobs.fix_timeout_secs}s`, sectionForm("jobs", [
           field("Jobs at the same time", numberInput("max_concurrent", s.jobs.max_concurrent, { min: 1, max: 8 })),
           field("/ask time limit (s)", numberInput("ask_timeout_secs", s.jobs.ask_timeout_secs, { min: 30 })),
-          field("/fix time limit (s)", numberInput("fix_timeout_secs", s.jobs.fix_timeout_secs, { min: 60 })),
+          field("/pr and /do time limit (s)", numberInput("fix_timeout_secs", s.jobs.fix_timeout_secs, { min: 60 })),
           h("div", { class: "muted small" }, "Worktrees: ", h("code", {}, s.jobs.worktree_dir)),
         ])),
         h("h3", {}, "Service"),
@@ -1247,7 +1287,7 @@ async function renderUsage() {
 
 // ---- audit log -------------------------------------------------------------------------
 
-const AUDIT_LABELS = { send_failed: "failed send", send: "sent", command: "command", agent: "agent job" };
+const AUDIT_LABELS = { send_failed: "failed send", send: "sent", command: "command", agent: "agent job", files: "files" };
 
 function auditBadge(n) {
   const b = document.getElementById("audit-badge");
@@ -1273,8 +1313,10 @@ function auditDetail(e) {
     case "command":
       return `/${d.command}${d.args ? " " + clipText(d.args, 80) : ""} · ${d.status}${d.sender ? " · " + d.sender.split("@")[0] : ""}`;
     case "agent":
-      return [jobLink(d.job), ` ${d.kind || "ask"} on ${d.project} with ${d.agent} · ${d.status}`,
+      return [jobLink(d.job), ` /${d.kind === "fix" ? "pr" : d.kind || "ask"} on ${d.project} with ${d.agent} · ${d.status}`,
         d.pr ? [" · ", h("a", { href: d.pr, target: "_blank", rel: "noopener noreferrer" }, "pull request")] : null];
+    case "files":
+      return `${d.action} ${d.path}${d.to ? " → " + d.to : ""} · ${d.status}`;
     case "send":
       return `${d.chars} characters${d.draft_id ? ` · draft #${d.draft_id}` : ""}`;
     default:

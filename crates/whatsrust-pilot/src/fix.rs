@@ -1,4 +1,4 @@
-//! `/fix` jobs: a coding agent changes the project in its own worktree and branch, and the
+//! `/pr` jobs (kind `fix`, their old name): a coding agent changes the project in its own worktree and branch, and the
 //! result becomes a pull request for the owner to review.
 //!
 //! 1. `git fetch origin <base>`, then a worktree on a new branch `pilot/<job>-<slug>` from
@@ -50,7 +50,7 @@ pub fn run(cfg: &Config, db: &mut Db, job: &JobRow) -> Result<(&'static str, Job
         .find(|a| a.id == job.agent_id)
         .with_context(|| format!("agent {:?} is not configured anymore", job.agent_id))?;
     if !project.pr.enabled {
-        bail!("project {:?} does not allow fix jobs anymore (pr.enabled is off)", project.id);
+        bail!("project {:?} does not allow /pr jobs anymore (pr.enabled is off)", project.id);
     }
     let limit = Duration::from_secs(cfg.jobs.fix_timeout_secs.min(agent.timeout_secs.max(60)));
     let started = Instant::now();

@@ -64,7 +64,7 @@ pub enum Progress {
 pub enum Access<'a> {
     /// `/ask`: read files only.
     ReadOnly,
-    /// `/fix`: read and edit files in the worktree, and run `test_command` where the CLI can
+    /// `/pr` and `/do`: read and edit files in the working folder, and run `test_command` where the CLI can
     /// allow a single command. No network tools.
     Write { test_command: Option<&'a str> },
     /// `/ask` by an agent with `full_access`: no permission checks, so it can run commands.

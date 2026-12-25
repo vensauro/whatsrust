@@ -13,6 +13,7 @@ review-pack/
 # whatsrust-pilot local config and data
 pilot.toml
 pilot.db*
+/trash/
 
 # daemon / pilot log files (WHATSRUST_LOG_DIR)
 logs/

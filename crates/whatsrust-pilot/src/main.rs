@@ -13,6 +13,7 @@ mod commands;
 mod config;
 mod db;
 mod fix;
+mod folders;
 mod http;
 mod ingest;
 mod jobs;
