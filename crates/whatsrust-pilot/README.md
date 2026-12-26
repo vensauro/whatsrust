@@ -13,6 +13,8 @@ through the daemon's REST API and adds:
   answered in your own chat ("Message yourself").
 - **Agent jobs**: `/ask` runs a coding agent read-only on a project and returns its answer;
   `/fix` lets it change the code on a new branch and opens a pull request.
+- **Private chats and videos**: chosen chats are read only by a model on this computer, which
+  also describes the videos you receive.
 - **Web UI** on `http://127.0.0.1:7280`: inbox by project, chat view, digest, jobs, LLM usage,
   audit log and settings.
 
@@ -67,6 +69,56 @@ signed in to Windows.
 `off` is also in the Start menu, as "Turn off whatsrust (comercial)". It keeps your messages,
 settings and WhatsApp login. Run `on` again after updating the code. Turn it off before using
 `run.ps1` by hand: otherwise it starts again within 5 minutes after you press Ctrl+C.
+
+### Private chats and videos
+
+A model on this computer can read chosen chats instead of the cloud one, and describe the videos
+you receive. Any OpenAI-compatible server on this computer works; with LM Studio:
+
+1. Download a model that sees images, for example `google/gemma-4-e4b`, and load it. `--gpu off`
+   leaves the graphics card to other programs. The default context of 4096 is too small for a chat:
+
+   ```powershell
+   lms load google/gemma-4-e4b --gpu off --context-length 16384
+   lms server start
+   ```
+
+2. In Settings, "AI on this computer", turn it on (or set `enabled = true` in `[local]`).
+3. In the chat's page choose "AI: this computer only", or send `/ai local <chat>`.
+
+For a local-only chat:
+
+- Summaries, requests, drafts and recaps use only the local model. When it is closed, the chat
+  waits and is tried again every 2 minutes; it never goes to the cloud. `local.base_url` must be
+  on this computer, and proxies and redirects are not followed.
+- Agents (`/ask`, `/fix`, trusted chats, automation 3) are refused: they run in the cloud.
+- The assistant in your own chat uses the cloud model, so it does not see the chat, nor what the
+  pilot wrote to you about it. `/resume` and `/draft` work. To change a draft, *reply to its message*.
+  What you type to the assistant yourself does go to its model. Make your own chat local-only too,
+  and the assistant runs on the local model and sees everything.
+- What the cloud model read before the change cannot be taken back. Changing a chat back to the
+  cloud lets that model read its recent messages.
+- Voice messages are transcribed by the daemon, whatever the chat. For private ones set
+  `WHISPER_MODEL_PATH`, so Whisper runs on this computer.
+
+A small model makes more mistakes: it can say nothing is pending when someone waits for you, or
+get a date wrong. `thinking = true` in `[local]` lets it think first, which is more reliable
+and several times slower on the CPU.
+
+`only = true` in `[local]` ("Use only this AI" in Settings) does the same for a whole number: every
+chat, new ones too, and the assistant in your own chat use the local model, and `/ask` and `/fix` are
+refused. No cloud client is created. Turning it off gives each chat back its own choice, so the cloud
+model can then read the recent messages of the others.
+
+With its server on, LM Studio also loads the model by itself when the pilot needs it, on the graphics
+card if there is room, and unloads it when idle. Its settings for the model decide the context size.
+
+Videos (`local.video`, needs ffmpeg) are described one at a time in the background, from up to
+`video_frames` pictures plus what is said, when Whisper runs on this computer. The video itself
+never leaves it. The description is text in the conversation: in a cloud chat, the cloud model
+reads it like any other message. Only videos newer than `triage.max_age_hours` are described, and a
+new one can take up to `ingest.resync_secs` to be noticed. Something that happens quickly between
+two pictures is missed.
 
 ### Agents (for `/ask` and `/fix`)
 
@@ -151,7 +203,8 @@ Send them from your own WhatsApp, in any chat. Replies come to your own chat.
 |---------|--------------|
 | `/resume <chat>` | summary and open items of a chat (name or number); in a chat: `/resume` |
 | `/digest [project\|unassigned] [24h\|3d]` | what happened, chats that need you first |
-| `/ai off <chat>`, `/ai on <chat>`, `/ai` | keep AI out of a chat, let it back in, list them (owner only). Off means no summaries, digest, drafts or agents, even on demand; messages are still stored. Same switch in the chat's page: "Turn AI off" |
+| `/ai off <chat>`, `/ai on <chat>`, `/ai` | keep AI out of a chat, let it back in, list them (owner only). Off means no summaries, digest, drafts or agents, even on demand; messages are still stored. Same choice in the chat's page. A local-only chat comes back as local-only |
+| `/ai local <chat>`, `/ai cloud <chat>` | let only the AI on this computer read a chat; undo it (owner only). See [Private chats and videos](#private-chats-and-videos) |
 | `/draft <chat>: <instruction>` | draft a reply to approve; in a chat: `/draft <instruction>` |
 | `/requests`, `/requests all`, `/requests <doing\|done\|drop\|open> <number>` | what people asked you for; with the closed ones; change one (owner only, also `/pedidos`) |
 | `/reminders`, `/reminders cancel <number>` | reminders you set; drop one (owner only, also `/lembretes`) |

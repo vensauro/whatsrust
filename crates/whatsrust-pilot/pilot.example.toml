@@ -48,6 +48,18 @@ max_daily_usd = 2.0        # enforced only when both prices are set
 # price_out_per_mtok = 2.50 # USD per million completion tokens
 timeout_secs = 120
 
+[local]                    # a model on this computer, for private chats and videos
+enabled = false
+base_url = "http://127.0.0.1:1234/v1" # LM Studio's server; must be on this computer
+model = "google/gemma-4-e4b"
+# api_key_env = "LOCAL_LLM_API_KEY"    # only if the server wants a key (Unsloth does)
+timeout_secs = 600
+only = false               # true: no cloud AI at all; every chat is local-only and agents are off
+thinking = false           # let it think first: more reliable, several times slower on the CPU
+video = true               # describe received videos with it, in every chat with AI on
+video_frames = 8           # pictures taken from each video, at most
+# video_language = "Portuguese"        # default: the language of the video
+
 # Who may send commands (/resume, /ask, /fix, ...). Everyone else is context only.
 [[senders]]
 jid = "5500000000000@s.whatsapp.net"

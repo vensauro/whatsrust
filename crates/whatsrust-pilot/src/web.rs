@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use tracing::{debug, info, warn};
 
 use crate::config::{bare_jid, normalize_jid, Config, ConfigHandle};
-use crate::db::{now_secs, ChatRow, Db, DraftRow, ProjectSource, SummaryRow};
+use crate::db::{now_secs, AiMode, ChatRow, Db, DraftRow, ProjectSource, SummaryRow};
 use crate::http::DaemonClient;
 use crate::jobs::Request as JobRequest;
 use crate::requests;
@@ -252,12 +252,15 @@ impl Web {
                 let body = json_body(req)?;
                 let mut db = self.db(&cfg)?;
                 let jid = chat_param(&db, body.get("jid").and_then(Value::as_str))?;
-                let off = body.get("off").and_then(Value::as_bool).context("missing off")?;
+                let mode = body.get("mode").and_then(Value::as_str).and_then(AiMode::parse);
+                let mode = mode.context("mode must be cloud, local or off")?;
                 if db.chat(&jid)?.is_none() {
                     return Ok(Response::error(404, format!("unknown chat {jid}")));
                 }
-                db.set_ai_off(&jid, off)?;
-                Response::ok(json!({ "ok": true, "ai_off": off }))
+                match crate::commands::set_ai_mode(&mut db, &cfg, &jid, mode) {
+                    Ok(()) => Response::ok(json!({ "ok": true, "ai": mode.as_str() })),
+                    Err(e) => Response::error(400, format!("{e:#}")),
+                }
             }
             ("POST", "/api/chat/triage") => {
                 let body = json_body(req)?;
@@ -542,7 +545,7 @@ fn project_json(cfg: &Config, id: &str) -> Value {
     }
 }
 
-fn chat_brief(db: &Db, c: &ChatRow, s: Option<&SummaryRow>) -> Result<Value> {
+fn chat_brief(db: &Db, cfg: &Config, c: &ChatRow, s: Option<&SummaryRow>) -> Result<Value> {
     Ok(json!({
         "jid": c.chat_jid,
         "name": c.name,
@@ -556,6 +559,11 @@ fn chat_brief(db: &Db, c: &ChatRow, s: Option<&SummaryRow>) -> Result<Value> {
         "summary": s.map(|s| s.text.clone()),
         "triaged": c.last_triaged_at.is_some(),
         "ai_off": c.ai_off,
+        "ai": match c.ai_mode() {
+            AiMode::Cloud if cfg.local.only => "local",
+            mode => mode.as_str(),
+        },
+        "only_local": cfg.local.only,
     }))
 }
 
@@ -568,10 +576,10 @@ pub fn inbox_json(db: &Db, cfg: &Config, days: u32) -> Result<Value> {
     let missed = crate::assist::missed_chats(db, cfg, now_secs())?;
     rows.retain(|(c, _)| !missed.iter().any(|m| m.chat_jid == c.chat_jid));
     let (off, rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(c, _)| c.ai_off);
-    let off = off.iter().map(|(c, _)| chat_brief(db, c, None)).collect::<Result<Vec<_>>>()?;
+    let off = off.iter().map(|(c, _)| chat_brief(db, cfg, c, None)).collect::<Result<Vec<_>>>()?;
     let missed = missed
         .iter()
-        .map(|c| chat_brief(db, c, db.latest_summary(&c.chat_jid)?.as_ref()))
+        .map(|c| chat_brief(db, cfg, c, db.latest_summary(&c.chat_jid)?.as_ref()))
         .collect::<Result<Vec<_>>>()?;
     let mut order: Vec<String> = cfg.projects.iter().map(|p| p.id.clone()).collect();
     let mut groups: HashMap<Option<String>, Vec<Value>> = HashMap::new();
@@ -581,7 +589,7 @@ pub fn inbox_json(db: &Db, cfg: &Config, days: u32) -> Result<Value> {
                 order.push(p.clone());
             }
         }
-        groups.entry(c.project_id.clone()).or_default().push(chat_brief(db, c, s.as_ref())?);
+        groups.entry(c.project_id.clone()).or_default().push(chat_brief(db, cfg, c, s.as_ref())?);
     }
     let mut out = Vec::new();
     for id in order {
@@ -667,7 +675,7 @@ pub fn digest_json(db: &Db, cfg: &Config, project: Option<&str>, days: u32) -> R
     let items = crate::assist::digest_items(db, cfg, project, since)?;
     let mut chats = Vec::with_capacity(items.len());
     for (c, s) in &items {
-        let mut v = chat_brief(db, c, s.as_ref())?;
+        let mut v = chat_brief(db, cfg, c, s.as_ref())?;
         v["attention"] = json!(crate::assist::needs_attention(c));
         v["project"] = c.project_id.as_deref().map_or(Value::Null, |p| project_json(cfg, p));
         v["open_items"] = s
@@ -715,7 +723,7 @@ pub fn chat_json(db: &mut Db, cfg: &Config, jid: &str, before: Option<i64>, limi
             })
         })
         .collect();
-    let brief = chat_brief(db, &c, summary.as_ref())?;
+    let brief = chat_brief(db, cfg, &c, summary.as_ref())?;
     if before.is_none() {
         db.mark_seen(jid, c.last_message_at)?;
     }
@@ -864,6 +872,18 @@ pub fn settings_json(cfg: &Config, handle: &ConfigHandle) -> Value {
             "max_daily_usd": cfg.llm.max_daily_usd,
             "priced": cfg.llm.cost_usd(0, 0).is_some(),
             "timeout_secs": cfg.llm.timeout_secs,
+        },
+        "local": {
+            "enabled": cfg.local.enabled,
+            "base_url": cfg.local.base_url,
+            "model": cfg.local.model,
+            "api_key_env": cfg.local.api_key_env,
+            "timeout_secs": cfg.local.timeout_secs,
+            "thinking": cfg.local.thinking,
+            "only": cfg.local.only,
+            "video": cfg.local.video,
+            "video_frames": cfg.local.video_frames,
+            "video_language": cfg.local.video_language,
         },
         "projects": cfg.projects.iter().map(|p| json!({
             "id": p.id,

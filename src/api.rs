@@ -2161,6 +2161,7 @@ async fn handle_transcribe_status(bridge: &WhatsAppBridge, req: &HttpRequest) ->
         let recent = queue.recent_jobs();
         json_ok(json!({
             "overview": overview,
+            "local": crate::transcribe::transcribes_locally(),
             "recent_jobs": recent,
         }))
     }

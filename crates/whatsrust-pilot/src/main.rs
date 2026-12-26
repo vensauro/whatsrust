@@ -20,6 +20,7 @@ mod llm;
 mod requests;
 mod settings;
 mod triage;
+mod video;
 mod web;
 mod wsl;
 
@@ -163,6 +164,14 @@ fn real_main() -> Result<()> {
                     "LLM: no key found in {} (environment or .env); triage will only apply project rules",
                     cfg.llm.api_key_env
                 ),
+            }
+            if cfg.local.enabled {
+                println!(
+                    "AI on this computer: {} at {}{}",
+                    cfg.local.model,
+                    cfg.local.base_url,
+                    if cfg.local.video { ", describes videos" } else { "" }
+                );
             }
             Ok(())
         }
@@ -331,6 +340,12 @@ fn real_main() -> Result<()> {
                 handle.clone(),
                 open_db()?,
                 DaemonClient::new(&cfg.pilot.whatsrust_url, cfg.whatsrust_token())?,
+            )?;
+            video::spawn_worker(
+                handle.clone(),
+                open_db()?,
+                DaemonClient::new(&cfg.pilot.whatsrust_url, cfg.whatsrust_token())?,
+                tx.clone(),
             )?;
             let mut ingest = Ingest::new(handle.clone(), open_db()?)?.with_notify(tx).with_commands(commands);
             ingest.run()

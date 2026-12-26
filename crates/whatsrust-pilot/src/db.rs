@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS messages (
@@ -140,6 +140,13 @@ ALTER TABLE jobs ADD COLUMN pr_url TEXT;
 ALTER TABLE jobs ADD COLUMN test_status TEXT;   -- passed | failed | none
 ";
 
+const SCHEMA_V12: &str = "
+ALTER TABLE chats ADD COLUMN ai_local INTEGER NOT NULL DEFAULT 0;     -- 1 = only the model on this computer may read this chat
+ALTER TABLE messages ADD COLUMN video_tries INTEGER NOT NULL DEFAULT 0; -- failed attempts to describe the video
+-- Messages of the owner's own chat that can quote a local-only chat: never shown to a cloud model.
+CREATE TABLE private_messages (message_id TEXT PRIMARY KEY);
+";
+
 const SCHEMA_V11: &str = "
 CREATE TABLE reminders (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -247,7 +254,7 @@ pub struct Message {
     pub text: Option<String>,
     pub media_path: Option<String>,
     pub timestamp: i64,
-    /// Whisper transcript of an audio message, from the daemon.
+    /// Whisper transcript of an audio message, from the daemon, or what a video shows and says.
     pub transcript: Option<String>,
 }
 
@@ -259,6 +266,7 @@ impl Message {
             other => other,
         });
         match self.transcript.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) if self.kind == "video" => format!("{base} (what the video shows: {t})"),
             Some(t) => format!("{base} (transcript: {t})"),
             None => base.to_string(),
         }
@@ -361,6 +369,9 @@ impl Db {
         if version < 11 {
             conn.execute_batch(&format!("BEGIN; {SCHEMA_V11} PRAGMA user_version = 11; COMMIT;"))?;
         }
+        if version < 12 {
+            conn.execute_batch(&format!("BEGIN; {SCHEMA_V12} PRAGMA user_version = 12; COMMIT;"))?;
+        }
         // Only when something changed: writing user_version is a commit that bumps every other
         // connection's `data_version`, which the web UI reads as "the database changed".
         if version != SCHEMA_VERSION {
@@ -422,7 +433,8 @@ impl Db {
         }
         let changed = self.conn.execute(
             "UPDATE messages SET transcript = ?2, transcribed_at = ?3
-             WHERE message_id = ?1 AND transcript IS NOT ?2",
+             WHERE message_id = ?1 AND transcript IS NOT ?2
+               AND NOT (kind = 'video' AND transcript IS NOT NULL)", // keep the description
             params![message_id, transcript, now_secs()],
         )? > 0;
         if !changed {
@@ -434,6 +446,31 @@ impl Db {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .optional()?)
+    }
+
+    /// The newest video still to be described: saved on disk, sent after `since_ts`, in a chat with
+    /// AI on, and not failed `max_tries` times.
+    pub fn next_video(&self, since_ts: i64, max_tries: i64, include_groups: bool) -> Result<Option<Message>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT message_id, chat_jid, sender_jid, sender_name, from_me, kind, text, media_path, timestamp,
+                        transcript
+                 FROM messages
+                 WHERE kind = 'video' AND transcript IS NULL AND media_path IS NOT NULL AND revoked = 0
+                   AND timestamp > ?1 AND video_tries < ?2
+                   AND chat_jid NOT IN (SELECT chat_jid FROM chats WHERE ai_off = 1 OR (is_group AND NOT ?3))
+                 ORDER BY video_tries, timestamp DESC LIMIT 1",
+                params![since_ts, max_tries, include_groups],
+                message_row,
+            )
+            .optional()?)
+    }
+
+    pub fn video_failed(&mut self, message_id: &str) -> Result<()> {
+        self.conn
+            .execute("UPDATE messages SET video_tries = video_tries + 1 WHERE message_id = ?1", params![message_id])?;
+        Ok(())
     }
 
     /// Whether a transcript arrived after `since` (wall clock) for a message of the chat at or
@@ -639,8 +676,53 @@ impl Db {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Keep AI out of a chat, or let it back in. Turning it off also clears what triage wanted
-    /// from the owner and stops the chat's queued or running agent jobs.
+    /// Choose which AI may read a chat. `Local` and `Off` stop its agent jobs, which run in the
+    /// cloud. `Local` also hides from the cloud assistant what the pilot already wrote in the
+    /// owner's own chat, since it can quote this one.
+    pub fn set_ai_mode(&mut self, chat_jid: &str, mode: AiMode) -> Result<()> {
+        if mode == AiMode::Off {
+            return self.set_ai_off(chat_jid, true);
+        }
+        let local = mode == AiMode::Local;
+        self.conn.execute("UPDATE chats SET ai_local = ?2 WHERE chat_jid = ?1", params![chat_jid, local])?;
+        self.set_ai_off(chat_jid, false)?;
+        if local {
+            self.cancel_chat_jobs(chat_jid)?;
+            self.conn.execute_batch(
+                "INSERT OR IGNORE INTO private_messages SELECT message_id FROM bot_messages;
+                 INSERT OR IGNORE INTO private_messages SELECT message_id FROM commands WHERE command <> 'chat';",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether any chat is local-only.
+    pub fn has_local_chats(&self) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM chats WHERE ai_local = 1)", [], |r| r.get(0))?)
+    }
+
+    /// Never show this message of the owner's own chat to a cloud model.
+    pub fn mark_private(&mut self, message_id: &str) -> Result<()> {
+        self.conn.execute("INSERT OR IGNORE INTO private_messages (message_id) VALUES (?1)", params![message_id])?;
+        Ok(())
+    }
+
+    fn cancel_chat_jobs(&mut self, chat_jid: &str) -> Result<()> {
+        let ids = {
+            let mut stmt =
+                self.conn.prepare("SELECT id FROM jobs WHERE chat_jid = ?1 AND status IN ('queued', 'running')")?;
+            let rows = stmt.query_map(params![chat_jid], |r| r.get(0))?;
+            rows.collect::<std::result::Result<Vec<i64>, _>>()?
+        };
+        for id in ids {
+            self.request_cancel(id)?;
+        }
+        Ok(())
+    }
+
+    /// Keep AI out of a chat, or let it back in (the same AI as before: a local-only chat stays
+    /// local-only). Turning it off also clears what triage wanted from the owner and stops the
+    /// chat's queued or running agent jobs.
     pub fn set_ai_off(&mut self, chat_jid: &str, off: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE chats SET ai_off = ?2, intent = CASE WHEN ?2 THEN NULL ELSE intent END, updated_at = ?3
@@ -648,15 +730,7 @@ impl Db {
             params![chat_jid, off, now_secs()],
         )?;
         if off {
-            let ids = {
-                let mut stmt =
-                    self.conn.prepare("SELECT id FROM jobs WHERE chat_jid = ?1 AND status IN ('queued', 'running')")?;
-                let rows = stmt.query_map(params![chat_jid], |r| r.get(0))?;
-                rows.collect::<std::result::Result<Vec<i64>, _>>()?
-            };
-            for id in ids {
-                self.request_cancel(id)?;
-            }
+            self.cancel_chat_jobs(chat_jid)?;
         }
         Ok(())
     }
@@ -668,6 +742,29 @@ impl Db {
             .prepare(&format!("SELECT {CHAT_COLUMNS} FROM chats WHERE ai_off = 1 ORDER BY last_message_at DESC"))?;
         let rows = stmt.query_map([], chat_row)?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Chats only the model on this computer may read, by most recent activity.
+    pub fn ai_local_chats(&self) -> Result<Vec<ChatRow>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {CHAT_COLUMNS} FROM chats WHERE ai_local = 1 AND ai_off = 0 ORDER BY last_message_at DESC"
+        ))?;
+        let rows = stmt.query_map([], chat_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Fails unless a cloud model or an agent may read this chat. Called before anything that
+    /// would show it to one.
+    pub fn ensure_cloud_ai(&self, chat_jid: &str) -> Result<()> {
+        self.ensure_ai_on(chat_jid)?;
+        if let Some(c) = self.chat(chat_jid)?.filter(|c| c.ai_local) {
+            let name = c.name.unwrap_or(c.chat_jid);
+            bail!(
+                "{name} uses only the AI on this computer, so agents and the cloud assistant cannot see it. \
+                 The commands /resume {name} and /draft {name}: <instruction> work"
+            );
+        }
+        Ok(())
     }
 
     /// Fails when the owner keeps AI out of this chat. Called before anything that would show
@@ -1315,31 +1412,39 @@ impl Db {
     }
 
     /// Conversation after `since_ts` in every chat with AI on, newest first, without deleted
-    /// messages.
-    pub fn visible_messages(&self, since_ts: i64) -> Result<Vec<Message>> {
+    /// messages. Local-only chats are included only for the `local` model.
+    pub fn visible_messages(&self, since_ts: i64, local: bool) -> Result<Vec<Message>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT message_id, chat_jid, sender_jid, sender_name, from_me, kind, text, media_path, timestamp,
                     transcript
              FROM messages
              WHERE timestamp > ?1 AND revoked = 0 AND {NOT_CONVERSATION}
-               AND chat_jid NOT IN (SELECT chat_jid FROM chats WHERE ai_off = 1)
+               AND chat_jid NOT IN (SELECT chat_jid FROM chats WHERE ai_off = 1 OR (ai_local = 1 AND NOT ?2))
              ORDER BY timestamp DESC, rowid DESC"
         ))?;
-        let rows = stmt.query_map(params![since_ts], message_row)?;
+        let rows = stmt.query_map(params![since_ts, local], message_row)?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// The newest `limit` messages of the owner's own chat, oldest first, commands and pilot
-    /// messages included (`true` = sent by the pilot).
-    pub fn self_history(&self, chat_jid: &str, since_ts: i64, limit: usize) -> Result<Vec<(Message, bool)>> {
+    /// messages included (`true` = sent by the pilot). Those that can quote a local-only chat are
+    /// included only for the `local` model.
+    pub fn self_history(
+        &self,
+        chat_jid: &str,
+        since_ts: i64,
+        limit: usize,
+        local: bool,
+    ) -> Result<Vec<(Message, bool)>> {
         let mut stmt = self.conn.prepare(
             "SELECT message_id, chat_jid, sender_jid, sender_name, from_me, kind, text, media_path, timestamp,
                     transcript, message_id IN (SELECT message_id FROM bot_messages) AS bot
              FROM messages WHERE chat_jid = ?1 AND timestamp > ?2 AND revoked = 0
+               AND (?4 OR message_id NOT IN (SELECT message_id FROM private_messages))
              ORDER BY timestamp DESC, rowid DESC LIMIT ?3",
         )?;
         let rows =
-            stmt.query_map(params![chat_jid, since_ts, limit as i64], |r| Ok((message_row(r)?, r.get("bot")?)))?;
+            stmt.query_map(params![chat_jid, since_ts, limit as i64, local], |r| Ok((message_row(r)?, r.get("bot")?)))?;
         let mut rows = rows.collect::<std::result::Result<Vec<_>, _>>()?;
         rows.reverse();
         Ok(rows)
@@ -1570,9 +1675,9 @@ impl Db {
             // have a value. Triage runs again over the merged history.
             tx.execute(
                 "INSERT INTO chats (chat_jid, name, is_group, last_message_at, last_message_id, project_id,
-                                    project_source, project_confidence, intent, ai_off, updated_at)
+                                    project_source, project_confidence, intent, ai_off, ai_local, updated_at)
                  SELECT ?2, name, is_group, last_message_at, last_message_id, project_id, project_source,
-                        project_confidence, intent, ai_off, ?3
+                        project_confidence, intent, ai_off, ai_local, ?3
                  FROM chats WHERE chat_jid = ?1
                  ON CONFLICT(chat_jid) DO UPDATE SET
                      name = COALESCE(chats.name, excluded.name),
@@ -1586,6 +1691,7 @@ impl Db {
                      project_id = COALESCE(chats.project_id, excluded.project_id),
                      intent = COALESCE(chats.intent, excluded.intent),
                      ai_off = MAX(chats.ai_off, excluded.ai_off),
+                     ai_local = MAX(chats.ai_local, excluded.ai_local),
                      last_triaged_ts = NULL,
                      updated_at = excluded.updated_at",
                 params![alias, canonical, now_secs()],
@@ -1636,6 +1742,47 @@ pub struct ChatRow {
     pub last_seen_at: i64,
     /// The owner keeps AI out of this chat.
     pub ai_off: bool,
+    /// Only the model on this computer may read this chat (when AI is not off).
+    pub ai_local: bool,
+}
+
+impl ChatRow {
+    pub fn ai_mode(&self) -> AiMode {
+        match (self.ai_off, self.ai_local) {
+            (true, _) => AiMode::Off,
+            (false, true) => AiMode::Local,
+            (false, false) => AiMode::Cloud,
+        }
+    }
+
+    /// May a model read this chat? `local`: the model runs on this computer.
+    pub fn readable_by(&self, local: bool) -> bool {
+        !self.ai_off && (local || !self.ai_local)
+    }
+}
+
+/// Which AI may read a chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiMode {
+    /// The `[llm]` model and the agents.
+    Cloud,
+    /// Only the `[local]` model.
+    Local,
+    Off,
+}
+
+impl AiMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AiMode::Cloud => "cloud",
+            AiMode::Local => "local",
+            AiMode::Off => "off",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [AiMode::Cloud, AiMode::Local, AiMode::Off].into_iter().find(|m| m.as_str() == s)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1843,7 +1990,7 @@ const NOT_CONVERSATION: &str = "message_id NOT IN (SELECT message_id FROM bot_me
 
 const CHAT_COLUMNS: &str = "chat_jid, name, is_group, last_message_at, project_id, project_source,
     project_confidence, suggested_project_id, suggested_confidence, intent, last_triaged_at, last_triaged_ts, last_seen_at,
-    ai_off";
+    ai_off, ai_local";
 
 fn chat_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatRow> {
     Ok(ChatRow {
@@ -1861,6 +2008,7 @@ fn chat_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatRow> {
         last_triaged_ts: r.get(11)?,
         last_seen_at: r.get(12)?,
         ai_off: r.get(13)?,
+        ai_local: r.get(14)?,
     })
 }
 
@@ -2081,6 +2229,51 @@ mod tests {
         assert_eq!(db.ai_off_chats().unwrap().len(), 1);
         db.set_ai_off("5511@s.whatsapp.net", false).unwrap();
         db.ensure_ai_on("5511@s.whatsapp.net").unwrap();
+    }
+
+    #[test]
+    fn ai_modes() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.insert_message(&msg("A", "77@lid", 100), Source::Live).unwrap();
+        db.insert_message(&msg("B", "5511@s.whatsapp.net", 200), Source::Live).unwrap();
+        db.set_ai_mode("77@lid", AiMode::Local).unwrap();
+        db.add_alias("77@lid", "5511@s.whatsapp.net").unwrap();
+        let jid = "5511@s.whatsapp.net";
+        let mode = |db: &Db| db.chat(jid).unwrap().unwrap().ai_mode();
+        assert_eq!(mode(&db), AiMode::Local, "survives merging a @lid chat");
+        assert!(db.ensure_ai_on(jid).is_ok() && db.ensure_cloud_ai(jid).is_err());
+        assert!(db.visible_messages(0, false).unwrap().is_empty());
+        assert_eq!(db.visible_messages(0, true).unwrap().len(), 2);
+        // Off and on again goes back to local, never to the cloud.
+        db.set_ai_off(jid, true).unwrap();
+        assert!(db.ensure_ai_on(jid).is_err() && db.visible_messages(0, true).unwrap().is_empty());
+        db.set_ai_off(jid, false).unwrap();
+        assert_eq!(mode(&db), AiMode::Local);
+        db.set_ai_mode(jid, AiMode::Cloud).unwrap();
+        db.ensure_cloud_ai(jid).unwrap();
+        assert!(!db.has_local_chats().unwrap());
+    }
+
+    #[test]
+    fn video_queue() {
+        let mut db = Db::open_in_memory().unwrap();
+        for (id, chat, ts) in [("OLD", "a@s.whatsapp.net", 5), ("V1", "a@s.whatsapp.net", 100), ("G", "g@g.us", 300)] {
+            let mut m = msg(id, chat, ts);
+            (m.kind, m.media_path) = ("video".into(), Some(format!("{id}.mp4")));
+            db.insert_message(&m, Source::Live).unwrap();
+        }
+        let next = |db: &Db, groups: bool| db.next_video(10, 2, groups).unwrap().map(|m| m.message_id);
+        assert_eq!(next(&db, true).as_deref(), Some("G"));
+        assert_eq!(next(&db, false).as_deref(), Some("V1"));
+        db.video_failed("G").unwrap();
+        assert_eq!(next(&db, true).as_deref(), Some("V1"), "a failed one waits behind the others");
+        assert!(db.apply_transcript("V1", "a cat").unwrap().is_some());
+        assert!(db.apply_transcript("V1", "meow").unwrap().is_none(), "the description stays");
+        assert_eq!(db.message("V1").unwrap().unwrap().0.prompt_text(), "hello V1 (what the video shows: a cat)");
+        db.video_failed("G").unwrap();
+        assert_eq!(next(&db, true), None);
+        db.set_ai_off("a@s.whatsapp.net", true).unwrap();
+        assert_eq!(db.next_video(0, 2, true).unwrap(), None, "AI off");
     }
 
     #[test]

@@ -68,7 +68,7 @@ pub fn draft_reply(
     }
 
     let reply = llm.complete_json(DRAFT_SYSTEM, &user)?;
-    record_usage(db, cfg, &reply)?;
+    record_usage(db, cfg, llm, &reply)?;
     let text = reply
         .value
         .get("reply")
@@ -159,7 +159,7 @@ pub fn recap(db: &mut Db, cfg: &Config, llm: &dyn Llm, chat_jid: &str, since_ts:
     user.push_str(&transcript(&msgs, &names));
 
     let reply = llm.complete_json(RECAP_SYSTEM, &user)?;
-    record_usage(db, cfg, &reply)?;
+    record_usage(db, cfg, llm, &reply)?;
     let text = reply
         .value
         .get("summary")

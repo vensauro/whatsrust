@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
-use crate::config::{Config, LlmSection};
+use crate::config::{Config, LlmSection, LocalSection};
 use crate::db::{now_secs, Db};
 
 /// A parsed JSON reply and what it cost.
@@ -23,7 +23,27 @@ pub struct LlmReply {
 /// Something that answers a system + user prompt with a JSON object.
 pub trait Llm: Send {
     fn complete_json(&self, system: &str, user: &str) -> Result<LlmReply>;
+    /// Whether it runs on this computer: it may then read local-only chats, and costs nothing.
+    fn is_local(&self) -> bool {
+        false
+    }
 }
+
+/// The model on this computer did not answer. The work waits for it: it never goes to the cloud.
+#[derive(Debug)]
+pub struct LocalUnavailable {
+    pub detail: String,
+    /// It answered, but with an error.
+    pub refused: bool,
+}
+
+impl std::fmt::Display for LocalUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the AI on this computer is not available ({}). Nothing was sent to the cloud", self.detail)
+    }
+}
+
+impl std::error::Error for LocalUnavailable {}
 
 pub struct OpenAiCompat {
     agent: ureq::Agent,
@@ -31,6 +51,7 @@ pub struct OpenAiCompat {
     api_key: String,
     model: String,
     reasoning_effort: Option<String>,
+    local: bool,
 }
 
 impl OpenAiCompat {
@@ -46,6 +67,27 @@ impl OpenAiCompat {
             api_key,
             model: cfg.model.clone(),
             reasoning_effort: cfg.reasoning_effort.clone(),
+            local: false,
+        }
+    }
+
+    /// The model on this computer. No proxy and no redirects: either could take a private chat
+    /// somewhere else.
+    pub fn local(cfg: &LocalSection, api_key: String) -> Self {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(cfg.timeout_secs)))
+            .http_status_as_error(false)
+            .proxy(None)
+            .max_redirects(0)
+            .build()
+            .into();
+        Self {
+            agent,
+            url: format!("{}/chat/completions", cfg.base_url.trim_end_matches('/')),
+            api_key,
+            model: cfg.model.clone(),
+            reasoning_effort: (!cfg.thinking).then(|| "none".into()),
+            local: true,
         }
     }
 
@@ -67,6 +109,17 @@ impl OpenAiCompat {
 
 impl Llm for OpenAiCompat {
     fn complete_json(&self, system: &str, user: &str) -> Result<LlmReply> {
+        self.complete_content(system, json!(user))
+    }
+
+    fn is_local(&self) -> bool {
+        self.local
+    }
+}
+
+impl OpenAiCompat {
+    /// Like `complete_json`; `user` is a text, or a list of text and image parts.
+    pub fn complete_content(&self, system: &str, user: Value) -> Result<LlmReply> {
         let mut body = json!({
             "model": self.model,
             "messages": [
@@ -78,6 +131,18 @@ impl Llm for OpenAiCompat {
         });
         if let Some(effort) = &self.reasoning_effort {
             body["reasoning_effort"] = json!(effort);
+        }
+        if self.local {
+            // LM Studio does not know "json_object".
+            body["response_format"] =
+                json!({ "type": "json_schema", "json_schema": { "name": "reply", "schema": { "type": "object" } } });
+            let down = |detail: String, refused| LocalUnavailable { detail, refused };
+            let (status, text, _) =
+                self.post(&body.to_string()).map_err(|e| down(format!("{}: {:#}", self.model, e), false))?;
+            if !(200..300).contains(&status) {
+                return Err(down(format!("{}: HTTP {status}: {}", self.model, truncate(&text, 300)), true).into());
+            }
+            return parse_completion(&text, &self.model);
         }
         let body = body.to_string();
 
@@ -97,14 +162,38 @@ impl Llm for OpenAiCompat {
 
 /// A client for the configured endpoint, or an error naming the missing key.
 pub fn from_config(cfg: &Config) -> Result<OpenAiCompat> {
+    // The last gate: no cloud client exists while the owner wants only local AI.
+    if cfg.local.only {
+        bail!("only the AI on this computer is allowed ([local] only)");
+    }
     let key = cfg
         .llm_api_key()
         .with_context(|| format!("no LLM API key: set {} in the environment or in a .env file", cfg.llm.api_key_env))?;
     Ok(OpenAiCompat::new(&cfg.llm, key))
 }
 
-/// Add a call's tokens (and cost, when priced) to today's usage.
-pub fn record_usage(db: &mut Db, cfg: &Config, reply: &LlmReply) -> Result<()> {
+/// A client for the model on this computer.
+pub fn local_from_config(cfg: &Config) -> Result<OpenAiCompat> {
+    if !cfg.local.enabled {
+        let detail = "[local] is off in the settings".into();
+        return Err(LocalUnavailable { detail, refused: false }.into());
+    }
+    let key = match cfg.local.api_key_env.as_deref().filter(|n| !n.trim().is_empty()) {
+        Some(name) => cfg
+            .env_value(name)
+            .ok_or_else(|| LocalUnavailable { detail: format!("{name} is not set in .env"), refused: false })?,
+        // Servers without a key ignore it.
+        None => "local".into(),
+    };
+    Ok(OpenAiCompat::local(&cfg.local, key))
+}
+
+/// Add a call's tokens (and cost, when priced) to today's usage. Local calls are free and do not
+/// count for the daily cap.
+pub fn record_usage(db: &mut Db, cfg: &Config, llm: &dyn Llm, reply: &LlmReply) -> Result<()> {
+    if llm.is_local() {
+        return Ok(());
+    }
     let usd = cfg.llm.cost_usd(reply.prompt_tokens, reply.completion_tokens).unwrap_or(0.0);
     db.record_usage(&crate::triage::utc_day(now_secs()), reply.prompt_tokens, reply.completion_tokens, usd)
 }

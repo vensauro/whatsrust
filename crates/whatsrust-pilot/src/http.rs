@@ -75,7 +75,7 @@ impl DaemonClient {
         self.post_json_wait(path, body, Duration::from_secs(60))
     }
 
-    fn post_json_wait(&self, path: &str, body: &serde_json::Value, wait: Duration) -> Result<serde_json::Value> {
+    pub fn post_json_wait(&self, path: &str, body: &serde_json::Value, wait: Duration) -> Result<serde_json::Value> {
         let body = body.to_string();
         let mut stream = self.connect(wait)?;
         let head = self.request_head("POST", path, "application/json");

@@ -97,10 +97,14 @@ pub fn offer(db: &mut Db, cfg: &Config, outbox: &dyn Outbox, draft_id: i64) -> R
         None => None,
     }
     .unwrap_or_default();
-    let text = format!(
-        "🤖 Draft #{} for *{name}*\n\n{last}{file}{body}\n\n{delivers}Send it? *ok* or *no*, or tell me what to change.",
-        d.id
-    );
+    // The assistant in this chat may be a cloud model: only an answer to the draft itself stays here.
+    let change = if db.chat(&d.chat_jid)?.is_some_and(|c| c.ai_local) {
+        "or *reply to this message* with what to change (written by the AI on this computer)"
+    } else {
+        "or tell me what to change"
+    };
+    let text =
+        format!("🤖 Draft #{} for *{name}*\n\n{last}{file}{body}\n\n{delivers}Send it? *ok* or *no*, {change}.", d.id);
     let id = send_bot_message(db, outbox, &cfg.self_chat(), &text, "offer", json!({ "draft_id": d.id }))?;
     db.mark_draft_offered(d.id, &id)
 }

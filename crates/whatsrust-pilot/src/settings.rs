@@ -113,6 +113,18 @@ pub fn save_section(handle: &ConfigHandle, section: &str, values: &Map<String, V
             ("max_daily_usd", Kind::Float),
             ("timeout_secs", Kind::Int),
         ],
+        "local" => &[
+            ("enabled", Kind::Bool),
+            ("only", Kind::Bool),
+            ("thinking", Kind::Bool),
+            ("base_url", Kind::Str),
+            ("model", Kind::Str),
+            ("api_key_env", Kind::OptStr),
+            ("timeout_secs", Kind::Int),
+            ("video", Kind::Bool),
+            ("video_frames", Kind::Int),
+            ("video_language", Kind::OptStr),
+        ],
         "triage" => &[
             ("enabled", Kind::Bool),
             ("debounce_secs", Kind::Int),

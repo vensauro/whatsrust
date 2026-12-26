@@ -30,6 +30,8 @@ pub struct Config {
     #[serde(default)]
     pub llm: LlmSection,
     #[serde(default)]
+    pub local: LocalSection,
+    #[serde(default)]
     pub senders: Vec<Sender>,
     #[serde(default)]
     pub projects: Vec<Project>,
@@ -187,6 +189,85 @@ impl Default for LlmSection {
             reasoning_effort: None,
         }
     }
+}
+
+/// The model on this computer (LM Studio, Unsloth, llama.cpp, Ollama), for local-only chats and
+/// for describing videos.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalSection {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Use no cloud AI at all: every chat is local-only, new ones too, and agents are off.
+    /// Without `enabled` nothing is read by any model.
+    #[serde(default)]
+    pub only: bool,
+    /// OpenAI-compatible endpoint. Must be on this computer.
+    #[serde(default = "default_local_base_url")]
+    pub base_url: String,
+    #[serde(default = "default_local_model")]
+    pub model: String,
+    /// Environment variable (or `.env` entry) with the server's API key, if it wants one.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default = "default_local_timeout")]
+    pub timeout_secs: u64,
+    /// Let the model think before it answers: more reliable, several times slower on the CPU.
+    #[serde(default)]
+    pub thinking: bool,
+    /// Describe received videos with this model, in every chat with AI on.
+    #[serde(default = "default_true")]
+    pub video: bool,
+    /// Pictures taken from each video, at most.
+    #[serde(default = "default_video_frames")]
+    pub video_frames: u32,
+    /// Language of the descriptions, e.g. `"Portuguese"`.
+    #[serde(default)]
+    pub video_language: Option<String>,
+}
+
+impl Default for LocalSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: default_local_base_url(),
+            model: default_local_model(),
+            api_key_env: None,
+            timeout_secs: default_local_timeout(),
+            thinking: false,
+            only: false,
+            video: true,
+            video_frames: default_video_frames(),
+            video_language: None,
+        }
+    }
+}
+
+fn default_local_base_url() -> String {
+    "http://127.0.0.1:1234/v1".into()
+}
+fn default_local_model() -> String {
+    "google/gemma-4-e4b".into()
+}
+fn default_local_timeout() -> u64 {
+    600
+}
+fn default_video_frames() -> u32 {
+    8
+}
+
+/// Whether an `http://` URL points at this computer.
+fn is_loopback_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else { return false };
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    if let Ok(addr) = authority.parse::<SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) if port.parse::<u16>().is_ok() => h,
+        _ => authority,
+    };
+    host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 impl LlmSection {
@@ -596,6 +677,22 @@ impl Config {
         }
         if self.llm.timeout_secs == 0 {
             errors.push("llm.timeout_secs must be at least 1".into());
+        }
+        // Checked even when it is off: local-only chats must never leave this computer.
+        if !is_loopback_url(&self.local.base_url) {
+            errors.push(format!(
+                "local.base_url must be on this computer, like http://127.0.0.1:1234/v1 (got {:?})",
+                self.local.base_url
+            ));
+        }
+        if self.local.model.trim().is_empty() {
+            errors.push("local.model must not be empty".into());
+        }
+        if self.local.timeout_secs == 0 {
+            errors.push("local.timeout_secs must be at least 1".into());
+        }
+        if !(1..=32).contains(&self.local.video_frames) {
+            errors.push("local.video_frames must be between 1 and 32".into());
         }
         let t = &self.triage;
         if !(0.0..=1.0).contains(&t.confidence_threshold) {
@@ -1129,6 +1226,28 @@ allow = [\"launch\"]
     }
 
     #[test]
+    fn the_local_model_must_be_on_this_computer() {
+        let with = |url: &str| {
+            Config::parse(&format!(
+                "[pilot]\nowner_jids = [\"1@s.whatsapp.net\"]\n[local]\nenabled = true\nbase_url = \"{url}\"\n"
+            ))
+        };
+        for ok in ["http://127.0.0.1:1234/v1", "http://localhost:8888/v1", "http://[::1]:80/v1", "http://127.0.0.1/v1"]
+        {
+            assert!(with(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "https://api.openai.com/v1",
+            "http://192.168.0.9:1234/v1",
+            "http://localhost.evil.com/v1",
+            "http://127.0.0.1:1234@evil.com/v1",
+            "http://localhost@evil.com",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn a_config_loaded_by_bare_file_name_gets_absolute_paths() {
         // Tests run in the crate folder, which holds the example config.
         let dir = std::env::temp_dir().join(format!("pilot-relcfg-{}", std::process::id()));
@@ -1231,7 +1350,8 @@ workdir = \".\"
         assert!(err("link = [\".env\"]").contains("only supported with wsl"));
         assert!(err("wsl = true\nlink = [\"../x\"]").contains("relative path inside workdir"));
         assert!(err("wsl = true\nagent = \"a\"\npr = { enabled = true }").contains("not supported with wsl"));
-        let windows = format!("{MINIMAL}\n[[projects]]\nid = \"app\"\nname = \"App\"\nworkdir = \"C:/code/app\"\nwsl = true\n");
+        let windows =
+            format!("{MINIMAL}\n[[projects]]\nid = \"app\"\nname = \"App\"\nworkdir = \"C:/code/app\"\nwsl = true\n");
         assert!(Config::parse(&windows).unwrap_err().to_string().contains("wsl.localhost"));
         let bad_dir = format!("{}\n[jobs]\nwsl_worktree_dir = \"tmp/jobs\"\n", project("wsl = true"));
         assert!(Config::parse(&bad_dir).unwrap_err().to_string().contains("absolute Linux folder"));

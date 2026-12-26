@@ -22,7 +22,7 @@ use crate::agenda;
 use crate::approvals;
 use crate::assist::{self, display_name, ChatMatch};
 use crate::config::{same_user, Config, ConfigHandle};
-use crate::db::{now_secs, ChatRow, Db, Message, ProjectSource, Source};
+use crate::db::{now_secs, AiMode, ChatRow, Db, Message, ProjectSource, Source};
 use crate::http::DaemonClient;
 use crate::jobs::Request;
 use crate::requests;
@@ -141,6 +141,17 @@ impl Outbox for DaemonClient {
     }
 }
 
+/// Choose which AI may read a chat. Refuses `Local` while there is no local model to do it.
+pub fn set_ai_mode(db: &mut Db, cfg: &Config, chat_jid: &str, mode: AiMode) -> Result<()> {
+    if mode == AiMode::Local && !cfg.local.enabled {
+        bail!("there is no AI on this computer yet: turn it on in Settings, \"AI on this computer\"");
+    }
+    if mode == AiMode::Cloud && cfg.local.only {
+        bail!("only the AI on this computer is allowed; change it in Settings, \"AI on this computer\"");
+    }
+    db.set_ai_mode(chat_jid, mode)
+}
+
 /// Send a pilot message (command reply, job result, draft) to `jid`, the owner's self-chat, and
 /// record it as a bot message so it is neither a command nor conversation. It always starts
 /// with [`BOT_MARK`]. A failed send is written to the audit log (kind `send_failed`) with
@@ -170,6 +181,12 @@ pub fn send_bot_message(
         }
     };
     db.add_bot_message(&id, jid)?;
+    // It can quote a local-only chat, unless the cloud assistant or the owner wrote it.
+    if db.chat(jid)?.is_some_and(|c| c.ai_local)
+        || (!matches!(origin, "assistant" | "reminder") && db.has_local_chats()?)
+    {
+        db.mark_private(&id)?;
+    }
     db.insert_message(
         &Message {
             message_id: id.clone(),
@@ -212,6 +229,11 @@ impl Commands {
         let db = self.triage.db_mut();
         if db.is_bot_message(&m.message_id)? || !db.claim_command(&m.message_id, &m.chat_jid, &sender, &cmd, &args)? {
             return Ok(None);
+        }
+
+        // What the owner types can be about a local-only chat ("/draft Ana: ...").
+        if db.has_local_chats()? {
+            db.mark_private(&m.message_id)?;
         }
 
         let owner = m.from_me || cfg.is_owner(&sender);
@@ -275,6 +297,8 @@ impl Commands {
             Some(v) => approvals::decide(db, &cfg, self.outbox.as_ref(), m, v),
             None => Ok(None),
         };
+        // The answer to a draft can quote its chat; the assistant's own words cannot.
+        let origin = if matches!(result, Ok(None)) { "assistant" } else { "approval" };
         let result = match result {
             Ok(Some(text)) => Ok((text, Vec::new())),
             Ok(None) => {
@@ -299,7 +323,7 @@ impl Commands {
             return Ok(None);
         }
         if !body.is_empty() {
-            if let Err(e) = send_bot_message(db, outbox, &me, &body, "assistant", json!({})) {
+            if let Err(e) = send_bot_message(db, outbox, &me, &body, origin, json!({})) {
                 warn!(error = %format!("{e:#}"), "could not send the assistant's reply");
             }
         }
@@ -392,25 +416,58 @@ impl Commands {
             }
             "ai" => {
                 let (switch, target) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
-                let off = match switch.to_ascii_lowercase().as_str() {
-                    "off" => true,
-                    "on" => false,
-                    "" => {
-                        let names: Vec<String> = self.triage.db().ai_off_chats()?.iter().map(display_name).collect();
-                        return Ok(if names.is_empty() {
-                            "AI is on for every chat. Turn it off for one with /ai off <chat>.".into()
-                        } else {
-                            format!("AI is off for {} chat(s): {}", names.len(), names.join(", "))
-                        });
+                let switch = switch.to_ascii_lowercase();
+                if switch.is_empty() {
+                    let list = |title: &str, chats: Vec<ChatRow>| {
+                        let names: Vec<String> = chats.iter().map(display_name).collect();
+                        (!names.is_empty()).then(|| format!("{title} {} chat(s): {}", names.len(), names.join(", ")))
+                    };
+                    let db = self.triage.db();
+                    let lines: Vec<String> = [
+                        list("Only the AI on this computer reads", db.ai_local_chats()?),
+                        list("AI is off for", db.ai_off_chats()?),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    if cfg.local.only {
+                        let off = list("AI is off for", db.ai_off_chats()?).map(|l| format!("\n{l}"));
+                        return Ok(format!(
+                            "Only the AI on this computer ({}) reads your chats. No cloud AI, no agents.{}",
+                            cfg.local.model,
+                            off.unwrap_or_default()
+                        ));
                     }
-                    _ => bail!("usage: /ai off <chat>, /ai on <chat>, or /ai for the list"),
-                };
+                    return Ok(if lines.is_empty() {
+                        "AI is on for every chat. Change one with /ai local <chat> or /ai off <chat>.".into()
+                    } else {
+                        lines.join("\n")
+                    });
+                }
+                if switch != "on" && AiMode::parse(&switch).is_none() {
+                    bail!("usage: /ai local|off|on|cloud <chat>, or /ai for the list");
+                }
                 let chat = self.target_chat(target, m)?;
-                self.triage.db_mut().set_ai_off(&chat.chat_jid, off)?;
-                Ok(if off {
-                    format!("*{}*: AI off. No summaries, digest, drafts or agents.", display_name(&chat))
-                } else {
-                    format!("*{}*: AI on, from the next message.", display_name(&chat))
+                let db = self.triage.db_mut();
+                match AiMode::parse(&switch) {
+                    Some(mode) => set_ai_mode(db, &cfg, &chat.chat_jid, mode)?,
+                    None => db.set_ai_off(&chat.chat_jid, false)?,
+                }
+                let name = display_name(&chat);
+                Ok(match db.chat(&chat.chat_jid)?.context("chat vanished")?.ai_mode() {
+                    AiMode::Cloud if cfg.local.only => {
+                        format!("*{name}*: AI on, with the AI on this computer ({}).", cfg.local.model)
+                    }
+                    AiMode::Off => format!("*{name}*: AI off. No summaries, digest, drafts or agents."),
+                    AiMode::Local => format!(
+                        "*{name}*: only the AI on this computer ({}) reads this chat now. No agents, and I cannot see \
+                         it when we talk here: use /resume and /draft.",
+                        cfg.local.model
+                    ),
+                    AiMode::Cloud => format!(
+                        "*{name}*: AI on, from the next message. It reads the recent messages of this chat with {}.",
+                        cfg.llm.model
+                    ),
                 })
             }
             "ask" => self.ask(args, m),
@@ -706,6 +763,7 @@ Commands (replies come here, to your own chat):
 /reminders — what you asked to be reminded of; /reminders cancel <number> drops one
 /morning — the morning summary, now
 /tag <chat> <project|none> — set a chat's project. In a chat: /tag <project>
+/ai local <chat> — only the AI on this computer reads a chat; /ai cloud <chat> undoes it
 /ai off <chat> — keep AI out of a chat; /ai on <chat> undoes it, /ai lists them
 /ask <project> <question> — a coding agent reads the project (read-only) and answers here. In a chat: /ask <question>, the answer is also saved as a draft
 /ask #<job> <question> — follow up on a job's answer
@@ -937,7 +995,68 @@ workdir = "."
         assert!(run("4", "/resume Ana").contains("AI is off for Ana"));
         assert!(run("5", "/ai on Ana").contains("AI on"));
         assert!(run("6", "/ai maybe").contains("usage"));
-        assert_eq!(sent.lock().unwrap().len(), 6);
+        assert!(run("7", "/ai local Ana").contains("no AI on this computer yet"));
+        assert_eq!(sent.lock().unwrap().len(), 7);
+    }
+
+    /// Fails on purpose: a local-only chat must not get here.
+    struct Cloud(Arc<Mutex<Vec<String>>>);
+    impl Llm for Cloud {
+        fn complete_json(&self, _s: &str, user: &str) -> Result<LlmReply> {
+            self.0.lock().unwrap().push(user.into());
+            let value = json!({ "reply": "ok" });
+            Ok(LlmReply { value, prompt_tokens: 1, completion_tokens: 1, model: "cloud".into() })
+        }
+    }
+
+    struct Local;
+    impl Llm for Local {
+        fn complete_json(&self, _s: &str, _u: &str) -> Result<LlmReply> {
+            let value = json!({"summary": "SECRET summary.", "intent": "needs_reply", "reply": "SECRET draft"});
+            Ok(LlmReply { value, prompt_tokens: 1, completion_tokens: 1, model: "local".into() })
+        }
+        fn is_local(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_local_chat_never_reaches_the_cloud_through_the_self_chat() {
+        let (c, sent) = setup();
+        let cfg = ConfigHandle::fixed(Config::parse(&format!("{CFG}\n[local]\nenabled = true\n")).unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let triage = Triage::new(cfg.clone(), c.triage.into_db(), None)
+            .with_llm(Box::new(Cloud(seen.clone())))
+            .with_local_llm(Box::new(Local));
+        let mut c = Commands::new(cfg, triage, Box::new(Sent(sent.clone())));
+        let me = c.cfg.current().self_chat();
+        let mut n = 0;
+        let mut run = |c: &mut Commands, text: &str, reply_to: Option<&str>| {
+            n += 1;
+            let mut m = cmd(&format!("L{n}"), &me, &me, true, text);
+            m.reply_to = reply_to.map(String::from);
+            c.handle(&m).unwrap().unwrap_or_default()
+        };
+        assert!(run(&mut c, "/ai local Ana", None).contains("only the AI on this computer"));
+        assert!(run(&mut c, "/ai", None).contains("reads 1 chat(s): Ana"));
+        assert!(run(&mut c, "/resume Ana", None).contains("SECRET summary"));
+        run(&mut c, "/draft Ana: tell her the SECRET result", None);
+        let offer = c.triage.db().offered_drafts().unwrap()[0].offer_message_id.clone().unwrap();
+        assert!(sent.lock().unwrap().iter().any(|(_, t)| t.contains("SECRET draft")));
+        assert!(seen.lock().unwrap().is_empty(), "no cloud call so far");
+
+        // A change to the draft is written by the local model too.
+        run(&mut c, "say SECRET twice", Some(&offer));
+        assert!(seen.lock().unwrap().is_empty());
+        let d = c.triage.db().offered_drafts().unwrap();
+        assert_eq!(d.len(), 1, "the new draft replaces the old one");
+
+        // Then the owner talks to the cloud assistant: nothing of the above is in what it gets.
+        run(&mut c, "good morning", None);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(!seen[0].contains("SECRET") && !seen[0].contains("Ana"), "{}", seen[0]);
+        assert!(c.triage.db().jobs(None, 5).unwrap().is_empty());
     }
 
     #[test]

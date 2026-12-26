@@ -157,7 +157,7 @@ function chatItem(c, active) {
       h(
         "div",
         { class: "row" },
-        h("span", { class: "chat-name" }, c.is_group ? "👥 " : "", chatName(c)),
+        h("span", { class: "chat-name" }, c.is_group ? "👥 " : "", c.ai === "local" ? h("span", { title: "Only the AI on this computer reads this chat" }, "🔒 ") : null, chatName(c)),
         h("span", { class: "time" }, fmtTime(c.last_message_at)),
       ),
       h(
@@ -175,6 +175,8 @@ function chatItem(c, active) {
     ),
   );
 }
+
+const AI_MODES = [["cloud", "AI: cloud"], ["local", "AI: this computer only"], ["off", "AI: off"]];
 
 // ---- chat view -------------------------------------------------------------------------
 
@@ -216,21 +218,21 @@ function renderChat(data, scrollTop) {
       : null;
 
   const triageBtn = c.ai_off ? null : h("button", { class: "btn", onclick: (e) => retriage(c.jid, e.target) }, "Re-triage");
-  const aiBtn = h(
-    "button",
+  const aiSelect = h(
+    "select",
     {
-      class: "btn",
-      title: c.ai_off ? "Let the AI summarize and draft in this chat again" : "No summaries, digest, drafts or agents for this chat",
-      onclick: () => setAiOff(c.jid, !c.ai_off),
+      onchange: (e) => setAiMode(c, e.target),
+      "aria-label": "Which AI reads this chat",
+      title: "Cloud: the usual model and agents. This computer only: nothing of this chat goes to a cloud model. Off: no AI at all.",
     },
-    c.ai_off ? "Turn AI on" : "Turn AI off",
+    AI_MODES.filter(([value]) => value !== "cloud" || !c.only_local).map(([value, label]) => h("option", { value, selected: value === c.ai }, label)),
   );
 
   const header = h(
     "div",
     { class: "chat-head" },
     h("div", {}, h("h2", {}, chatName(c)), h("div", { class: "muted small" }, c.jid)),
-    h("div", { class: "chat-actions" }, select, source, triageBtn, aiBtn),
+    h("div", { class: "chat-actions" }, select, source, triageBtn, aiSelect),
   );
 
   const msgs = h(
@@ -394,7 +396,7 @@ function messageEl(m) {
       h("span", { class: "time", title: `Message ID: ${m.id} (click to copy)`, onclick: (e) => copyId(m.id, e.target) }, fmtTime(m.ts)),
     ),
     h("div", { class: "msg-text" }, text || `[${m.kind}]`),
-    m.transcript && !m.revoked ? h("div", { class: "msg-transcript", title: "Transcript" }, m.transcript) : null,
+    m.transcript && !m.revoked ? h("div", { class: "msg-transcript", title: m.kind === "video" ? "What the video shows" : "Transcript" }, m.transcript) : null,
     m.kind === "audio" && !m.revoked ? transcribeButton(m.id, m.transcript) : null,
     m.edited && !m.revoked ? h("div", { class: "muted small" }, "edited") : null,
   );
@@ -955,11 +957,18 @@ async function setProject(jid, project) {
   }
 }
 
-async function setAiOff(jid, off) {
+async function setAiMode(c, select) {
+  const mode = select.value;
+  // What was kept on this computer would leave it: never by a slip of the mouse.
+  if (c.ai === "local" && mode === "cloud" && !confirm("Let the cloud model read this chat, including its recent messages?")) {
+    select.value = c.ai;
+    return;
+  }
   try {
-    await api("/api/chat/ai", { jid, off });
-    await Promise.all([loadChat(jid, { keepScroll: true }), loadInbox()]);
+    await api("/api/chat/ai", { jid: c.jid, mode });
+    await Promise.all([loadChat(c.jid, { keepScroll: true }), loadInbox()]);
   } catch (e) {
+    select.value = c.ai;
     alert(e.message);
   }
 }
@@ -1160,6 +1169,19 @@ async function renderSettings() {
           field("Daily token cap", numberInput("max_daily_tokens", s.llm.max_daily_tokens, { min: 0 })),
           field("Daily USD cap", numberInput("max_daily_usd", s.llm.max_daily_usd, { min: 0, step: "0.1" }), s.llm.priced ? null : "Only applies when prices are set in the file."),
           field("Timeout (s)", numberInput("timeout_secs", s.llm.timeout_secs, { min: 5 })),
+        ])),
+        h("h3", {}, "AI on this computer"),
+        card(s.local.enabled ? s.local.model : "Off", s.local.enabled ? s.local.base_url : "for private chats and videos", sectionForm("local", [
+          checkbox("enabled", s.local.enabled, "Use a model on this computer (LM Studio, Unsloth, llama.cpp)"),
+          checkbox("only", s.local.only, "Use only this AI: no chat goes to a cloud model, and agents are off"),
+          checkbox("thinking", s.local.thinking, "Let it think first: more reliable, slower"),
+          field("Endpoint", textInput("base_url", s.local.base_url), "Must be on this computer. LM Studio: http://127.0.0.1:1234/v1"),
+          field("Model", textInput("model", s.local.model)),
+          field("API key variable", textInput("api_key_env", s.local.api_key_env, { placeholder: "empty: no key" }), "Name of the variable in .env, only if the server wants a key."),
+          checkbox("video", s.local.video, "Describe received videos with it, in every chat with AI on"),
+          field("Pictures per video", numberInput("video_frames", s.local.video_frames, { min: 1, max: 32 }), "More pictures see more, and take longer."),
+          field("Language of the descriptions", textInput("video_language", s.local.video_language, { placeholder: "same as the video" })),
+          field("Timeout (s)", numberInput("timeout_secs", s.local.timeout_secs, { min: 5 })),
         ])),
         h("h3", {}, "Triage"),
         card(s.triage.enabled ? "On" : "Off", `debounce ${s.triage.debounce_secs}s`, sectionForm("triage", [

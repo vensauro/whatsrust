@@ -337,6 +337,15 @@ pub fn whisper_configured() -> bool {
         || find_local_whisper_command().is_some()
 }
 
+/// Whether transcription runs on this computer. With a local model there is no fallback to an
+/// API; the local CLI is used only without an API key.
+pub fn transcribes_locally() -> bool {
+    let api_key = ["WHISPER_API_KEY", "OPENAI_API_KEY"]
+        .iter()
+        .any(|k| std::env::var(k).is_ok());
+    local_model_path().is_some() || (!api_key && find_local_whisper_command().is_some())
+}
+
 /// Whether received audio should be transcribed automatically: Whisper is configured and
 /// `WHISPER_AUTO` is not set to `0`, `false` or `off`.
 pub fn auto_transcribe_enabled() -> bool {

@@ -57,8 +57,17 @@ pub struct Request<'a> {
     pub parent: Option<i64>,
 }
 
+/// Agents run in the cloud, so none starts while only local AI is allowed.
+fn ensure_agents_allowed(cfg: &Config) -> Result<()> {
+    if cfg.local.only {
+        bail!("agents run in the cloud, and only the AI on this computer is allowed here (Settings, \"AI on this computer\")");
+    }
+    Ok(())
+}
+
 /// Queue an `/ask` job. Without `parent`, `project` must have an agent.
 pub fn enqueue_ask(db: &mut Db, cfg: &Config, req: &Request<'_>) -> Result<i64> {
+    ensure_agents_allowed(cfg)?;
     let Request { project, question, chat_jid, requested_by, notify_jid, parent } = *req;
     let question = question.trim();
     if question.is_empty() {
@@ -89,7 +98,7 @@ pub fn enqueue_ask(db: &mut Db, cfg: &Config, req: &Request<'_>) -> Result<i64> 
         bail!("agent {agent_id:?} is not configured anymore");
     }
     if let Some(c) = &chat {
-        db.ensure_ai_on(c)?;
+        db.ensure_cloud_ai(c)?;
     }
     db.insert_job(&NewJob {
         kind: "ask".into(),
@@ -106,6 +115,7 @@ pub fn enqueue_ask(db: &mut Db, cfg: &Config, req: &Request<'_>) -> Result<i64> 
 /// Queue a `/fix` job: `req.question` is the task. The project needs an agent and
 /// `pr.enabled`. Fix jobs have no follow-ups: a new request starts a new branch.
 pub fn enqueue_fix(db: &mut Db, cfg: &Config, req: &Request<'_>) -> Result<i64> {
+    ensure_agents_allowed(cfg)?;
     let Request { project, question: task, chat_jid, requested_by, notify_jid, parent } = *req;
     if parent.is_some() {
         bail!("fix jobs cannot be followed up; describe the whole change in a new /fix");
@@ -127,7 +137,7 @@ pub fn enqueue_fix(db: &mut Db, cfg: &Config, req: &Request<'_>) -> Result<i64> 
         bail!("agent {agent:?} is not configured anymore");
     }
     if let Some(c) = chat_jid {
-        db.ensure_ai_on(c)?;
+        db.ensure_cloud_ai(c)?;
     }
     db.insert_job(&NewJob {
         kind: "fix".into(),
@@ -208,13 +218,13 @@ fn queue_auto(
     question: &str,
     notify_jid: Option<&str>,
 ) -> Result<Option<i64>> {
-    if project.agent.is_none() || cfg.is_owner(chat_jid) {
+    if cfg.local.only || project.agent.is_none() || cfg.is_owner(chat_jid) {
         return Ok(None);
     }
     let Some(chat) = db.chat(chat_jid)? else {
         return Ok(None);
     };
-    if chat.ai_off || db.active_job_for_chat(chat_jid)? {
+    if !chat.readable_by(false) || db.active_job_for_chat(chat_jid)? {
         return Ok(None);
     }
     if db.jobs(Some(chat_jid), 1)?.first().is_some_and(|j| j.created_at >= chat.last_message_at) {
@@ -291,7 +301,10 @@ pub fn run_job(handle: &ConfigHandle, job: JobRow, outbox: Option<&dyn Outbox>) 
     info!(job = job.id, project = %job.project_id, agent = %job.agent_id, "job started");
     db.add_job_event(job.id, "info", &format!("started: {} on {}", job.agent_id, job.project_id))?;
 
-    let (status, mut outcome) = if job.kind == "fix" {
+    // Checked again here: the job may have waited in the queue since before the setting changed.
+    let (status, mut outcome) = if let Err(e) = ensure_agents_allowed(&cfg) {
+        ("failed", JobOutcome { error: Some(format!("{e:#}")), ..Default::default() })
+    } else if job.kind == "fix" {
         match crate::fix::run(&cfg, &mut db, &job) {
             Ok(r) => r,
             Err(e) => ("failed", JobOutcome { error: Some(format!("{e:#}")), ..Default::default() }),
@@ -1111,6 +1124,23 @@ kind = "claude"
         assert_eq!((again.kind.as_str(), again.project_id.as_str(), again.status.as_str()), ("fix", "app", "queued"));
         assert_eq!(again.question, "make it faster");
         assert!(retry(&mut db, &cfg, 999, "ui").is_err());
+    }
+
+    #[test]
+    fn only_local_ai_refuses_agents() {
+        let cfg = Config::parse(&format!("{CFG}\n[local]\nonly = true\n")).unwrap();
+        let mut db = Db::open_in_memory().unwrap();
+        let req = Request {
+            project: Some("shop"),
+            question: "x",
+            chat_jid: None,
+            requested_by: "ui",
+            notify_jid: None,
+            parent: None,
+        };
+        assert!(enqueue_ask(&mut db, &cfg, &req).unwrap_err().to_string().contains("run in the cloud"));
+        assert!(enqueue_fix(&mut db, &cfg, &req).is_err());
+        assert!(db.jobs(None, 5).unwrap().is_empty());
     }
 
     #[test]

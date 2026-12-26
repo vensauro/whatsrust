@@ -17,7 +17,7 @@
 //! Message text goes to the model inside a delimited block marked as untrusted data.
 //! The daily token cap (and USD cap, when prices are configured) stops automatic calls.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,7 @@ use tracing::{debug, info, warn};
 use crate::config::{Config, ConfigHandle};
 use crate::db::{now_secs, ChatRow, Db, Message, ProjectSource, SummaryRow};
 use crate::http::DaemonClient;
-use crate::llm::{Llm, LlmReply};
+use crate::llm::{Llm, LocalUnavailable};
 
 pub const INTENTS: &[&str] = &["none", "needs_reply", "question_about_project", "request_change"];
 pub const OPEN_ITEM_KINDS: &[&str] = &["question", "promise", "deadline", "todo"];
@@ -58,12 +58,48 @@ pub struct Triage {
     db: Db,
     client: Option<DaemonClient>,
     /// Fixed model for tests; otherwise a client is built from the current config per call.
-    llm: Option<Box<dyn Llm>>,
+    llm: FixedLlm,
+    /// The same for the model on this computer.
+    local_llm: FixedLlm,
+}
+
+/// A model set by a test, instead of one built from the config.
+type FixedLlm = Option<Box<dyn Llm>>;
+
+/// The model that may read a chat: the one on this computer for a local-only chat, else the
+/// cloud one. This is the only place that chooses, and it never falls back to the other. A chat
+/// with AI off has none.
+fn with_llm<T>(
+    db: &mut Db,
+    cfg: &Config,
+    fixed: (&FixedLlm, &FixedLlm),
+    chat_jid: &str,
+    f: impl FnOnce(&mut Db, &dyn Llm) -> Result<T>,
+) -> Result<T> {
+    db.ensure_ai_on(chat_jid)?;
+    let local = cfg.local.only || db.chat(chat_jid)?.is_some_and(|c| c.ai_local);
+    let (cloud_llm, local_llm) = fixed;
+    if let Some(l) = if local { local_llm } else { cloud_llm } {
+        return f(db, l.as_ref());
+    }
+    let built = if local { crate::llm::local_from_config(cfg)? } else { crate::llm::from_config(cfg)? };
+    f(db, &built)
 }
 
 impl Triage {
     pub fn new(cfg: ConfigHandle, db: Db, client: Option<DaemonClient>) -> Self {
-        Self { cfg, db, client, llm: None }
+        Self { cfg, db, client, llm: None, local_llm: None }
+    }
+
+    #[cfg(test)]
+    pub fn with_local_llm(mut self, llm: Box<dyn Llm>) -> Self {
+        self.local_llm = Some(llm);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn into_db(self) -> Db {
+        self.db
     }
 
     #[cfg(test)]
@@ -83,46 +119,42 @@ impl Triage {
     /// Draft a reply for a chat (on demand) and store it as the pending draft.
     pub fn draft(&mut self, chat_jid: &str, instruction: Option<&str>, source: &str) -> Result<crate::db::DraftRow> {
         let cfg = self.cfg.current();
-        let owned;
-        let llm: &dyn Llm = match &self.llm {
-            Some(l) => l.as_ref(),
-            None => {
-                owned = crate::llm::from_config(&cfg)?;
-                &owned
-            }
-        };
-        crate::assist::draft_reply(&mut self.db, &cfg, llm, chat_jid, instruction, source)
+        with_llm(&mut self.db, &cfg, (&self.llm, &self.local_llm), chat_jid, |db, llm| {
+            crate::assist::draft_reply(db, &cfg, llm, chat_jid, instruction, source)
+        })
     }
 
     /// Summarize the period of a chat since `since_ts` (on demand, not stored).
     pub fn recap(&mut self, chat_jid: &str, since_ts: i64) -> Result<crate::assist::Recap> {
         let cfg = self.cfg.current();
-        let owned;
-        let llm: &dyn Llm = match &self.llm {
-            Some(l) => l.as_ref(),
-            None => {
-                owned = crate::llm::from_config(&cfg)?;
-                &owned
-            }
-        };
-        crate::assist::recap(&mut self.db, &cfg, llm, chat_jid, since_ts)
+        with_llm(&mut self.db, &cfg, (&self.llm, &self.local_llm), chat_jid, |db, llm| {
+            crate::assist::recap(db, &cfg, llm, chat_jid, since_ts)
+        })
     }
 
     /// Answer a plain message the owner wrote in their own chat.
     pub fn converse(&mut self, message_id: &str, text: &str, quoted: Option<i64>) -> Result<crate::assistant::Answer> {
         let cfg = self.cfg.current();
-        if let Some(reason) = self.over_budget(&cfg)? {
+        let me = cfg.self_chat();
+        let local = cfg.local.only || self.db.chat(&me)?.is_some_and(|c| c.ai_local);
+        // A change to a draft for a local-only chat: the cloud assistant must not see it.
+        if let Some(d) = quoted.map(|id| self.db.draft(id)).transpose()?.flatten() {
+            if !local && self.db.chat(&d.chat_jid)?.is_some_and(|c| c.ai_local) {
+                self.db.mark_private(message_id)?;
+                if d.file_path.is_some() || d.request_id.is_some() {
+                    anyhow::bail!("change this draft in the chat's page: http://{}/", cfg.pilot.bind);
+                }
+                let instruction = format!("Change this reply: \"{}\"\nWhat to change: {text}", d.text);
+                let new = self.draft(&d.chat_jid, Some(&instruction), "llm:command")?;
+                return Ok(crate::assistant::Answer { reply: String::new(), drafts: vec![new.id] });
+            }
+        }
+        if let (false, Some(reason)) = (local, self.over_budget(&cfg)?) {
             anyhow::bail!("{reason}. Commands and *ok* still work");
         }
-        let owned;
-        let llm: &dyn Llm = match &self.llm {
-            Some(l) => l.as_ref(),
-            None => {
-                owned = crate::llm::from_config(&cfg)?;
-                &owned
-            }
-        };
-        crate::assistant::answer(&mut self.db, &cfg, llm, message_id, text, quoted)
+        with_llm(&mut self.db, &cfg, (&self.llm, &self.local_llm), &me, |db, llm| {
+            crate::assistant::answer(db, &cfg, llm, message_id, text, quoted)
+        })
     }
 
     /// Triage one chat. `force` (on-demand) bypasses `enabled`, the group/unassigned/level-0
@@ -185,7 +217,7 @@ impl Triage {
             return self.skip(&chat, "no messages");
         }
 
-        if !force {
+        if !force && !cfg.local.only && !chat.ai_local {
             if let Some(reason) = self.over_budget(&cfg)? {
                 // Not marked as triaged: it is picked up again once the cap resets.
                 return Ok(Outcome::Skipped(reason));
@@ -219,8 +251,11 @@ impl Triage {
         } else {
             user
         };
-        let reply = self.call_llm(&cfg, &user)?;
-        crate::llm::record_usage(&mut self.db, &cfg, &reply)?;
+        let reply = with_llm(&mut self.db, &cfg, (&self.llm, &self.local_llm), &chat.chat_jid, |db, llm| {
+            let reply = llm.complete_json(SYSTEM_PROMPT, &user)?;
+            crate::llm::record_usage(db, &cfg, llm, &reply)?;
+            Ok(reply)
+        })?;
         let mut result = parse_result(&reply.value, &cfg)?;
         if cfg.is_owner(&chat.chat_jid) {
             // Notes to self never wait for a reply.
@@ -380,13 +415,6 @@ impl Triage {
             return Ok(Some(format!("daily USD cap reached (${:.2} ≥ llm.max_daily_usd)", u.usd)));
         }
         Ok(None)
-    }
-
-    fn call_llm(&self, cfg: &Config, user: &str) -> Result<LlmReply> {
-        if let Some(llm) = &self.llm {
-            return llm.complete_json(SYSTEM_PROMPT, user);
-        }
-        crate::llm::from_config(cfg)?.complete_json(SYSTEM_PROMPT, user)
     }
 }
 
@@ -613,11 +641,16 @@ struct Worker {
     pending: HashMap<String, (Instant, Instant)>,
     /// Consecutive failures per chat, for retry backoff.
     failures: HashMap<String, u32>,
+    /// Local-only chats waiting for the model on this computer (logged once).
+    waiting: HashSet<String>,
 }
+
+/// How often a local-only chat tries again while its model is not available.
+const LOCAL_RETRY: Duration = Duration::from_secs(120);
 
 impl Worker {
     fn new(triage: Triage) -> Self {
-        Self { triage, pending: HashMap::new(), failures: HashMap::new() }
+        Self { triage, pending: HashMap::new(), failures: HashMap::new(), waiting: HashSet::new() }
     }
 
     fn run(mut self, rx: Receiver<String>) {
@@ -664,9 +697,18 @@ impl Worker {
                 match self.triage.triage_chat(&chat, false) {
                     Ok(outcome) => {
                         self.failures.remove(&chat);
+                        self.waiting.remove(&chat);
                         if let Outcome::Skipped(reason) = outcome {
                             debug!(chat = %chat, %reason, "triage skipped");
                         }
+                    }
+                    // The local model is closed or busy: the chat waits for it, however long.
+                    Err(e) if e.downcast_ref::<LocalUnavailable>().is_some() => {
+                        if self.waiting.insert(chat.clone()) {
+                            warn!(chat = %chat, error = %format!("{e:#}"), "a local-only chat waits for its model");
+                        }
+                        let at = Instant::now() + LOCAL_RETRY;
+                        self.pending.insert(chat, (at, at));
                     }
                     Err(e) => {
                         let n = self.failures.entry(chat.clone()).or_insert(0);
@@ -727,7 +769,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::db::Source;
+    use crate::db::{AiMode, Source};
+    use crate::llm::LlmReply;
 
     const CFG: &str = r#"
 [pilot]
@@ -823,6 +866,73 @@ automation = 0
 
         t.db.set_ai_off(jid, false).unwrap();
         assert!(matches!(t.triage_chat(jid, true).unwrap(), Outcome::Triaged { .. }));
+    }
+
+    #[test]
+    fn a_local_chat_waits_and_never_falls_back_to_the_cloud() {
+        let (mut t, seen) = setup(reply(Some(("shop", 0.9))));
+        let jid = "5511@s.whatsapp.net";
+        let now = now_secs();
+        add(&mut t, "A", jid, now - 50, "segredo");
+        t.db.set_ai_mode(jid, AiMode::Local).unwrap();
+        // [local] is off in this config: the same as a model that does not answer.
+        for e in [
+            t.triage_chat(jid, false).unwrap_err(),
+            t.triage_chat(jid, true).unwrap_err(),
+            t.draft(jid, None, "llm:ui").map(|_| ()).unwrap_err(),
+            t.recap(jid, 0).map(|_| ()).unwrap_err(),
+        ] {
+            assert!(e.downcast_ref::<LocalUnavailable>().is_some(), "{e:#}");
+        }
+        assert!(seen.lock().unwrap().is_empty(), "nothing went to the cloud model");
+        assert_eq!(t.db.chats_to_triage(0).unwrap(), vec![jid.to_string()], "still waiting");
+    }
+
+    #[test]
+    fn only_local_ai_covers_every_chat() {
+        let (mut t, seen) = setup(reply(Some(("shop", 0.9))));
+        t.cfg = ConfigHandle::fixed(Config::parse(&format!("{CFG}\n[local]\nonly = true\n")).unwrap());
+        let jid = "5511@s.whatsapp.net";
+        let now = now_secs();
+        add(&mut t, "A", jid, now - 50, "segredo");
+        for e in [
+            t.triage_chat(jid, false).unwrap_err(),
+            t.draft(jid, None, "llm:ui").map(|_| ()).unwrap_err(),
+            t.converse("M", "oi", None).map(|_| ()).unwrap_err(),
+        ] {
+            assert!(e.downcast_ref::<LocalUnavailable>().is_some(), "{e:#}");
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(crate::llm::from_config(&t.cfg.current()).is_err(), "no cloud client at all");
+    }
+
+    /// The assistant on a real local model: `PILOT_TEST_LOCAL_URL` and `PILOT_TEST_LOCAL_MODEL`.
+    #[test]
+    #[ignore]
+    fn live_local_assistant() {
+        let env = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("set {n}"));
+        let cfg = Config::parse(&format!(
+            "{CFG}\n[local]\nenabled = true\nonly = true\nthinking = true\nbase_url = \"{}\"\nmodel = \"{}\"\n",
+            env("PILOT_TEST_LOCAL_URL"),
+            env("PILOT_TEST_LOCAL_MODEL")
+        ))
+        .unwrap();
+        let mut t = Triage::new(ConfigHandle::fixed(cfg), Db::open_in_memory().unwrap(), None);
+        let jid = "5511@s.whatsapp.net";
+        let now = now_secs();
+        add(&mut t, "A", jid, now - 500, "Oi! O exame da minha mãe deu tudo normal, graças a Deus");
+        add(&mut t, "B", jid, now - 300, "Você consegue me buscar no aeroporto quinta às 15h?");
+        t.db.set_chat_name(jid, "Ana").unwrap();
+        for (i, text) in
+            ["o que a Ana me pediu?", "o que ela disse do exame?", "responde a Ana dizendo que consigo sim"]
+                .iter()
+                .enumerate()
+        {
+            let start = Instant::now();
+            let a = t.converse(&format!("Q{i}"), text, None).unwrap();
+            let drafts: Vec<String> = a.drafts.iter().map(|d| t.db.draft(*d).unwrap().unwrap().text).collect();
+            println!("{:.0}s: {text} -> {} | drafts {drafts:?}", start.elapsed().as_secs_f64(), a.reply);
+        }
     }
 
     #[test]
