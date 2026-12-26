@@ -17,6 +17,7 @@ pub enum Entry {
     Project,
     Sender,
     Agent,
+    Folder,
 }
 
 impl Entry {
@@ -25,6 +26,7 @@ impl Entry {
             "project" => Self::Project,
             "sender" => Self::Sender,
             "agent" => Self::Agent,
+            "folder" => Self::Folder,
             other => bail!("unknown settings entry {other:?}"),
         })
     }
@@ -33,6 +35,7 @@ impl Entry {
             Self::Project => "projects",
             Self::Sender => "senders",
             Self::Agent => "agents",
+            Self::Folder => "folders",
         }
     }
     fn key(self) -> &'static str {
@@ -83,6 +86,14 @@ pub fn save_entry(
             Entry::Project => apply_project(table, values),
             Entry::Sender => apply_sender(table, values),
             Entry::Agent => apply_agent(table, values),
+            Entry::Folder => {
+                for (name, kind) in [("path", Kind::Str), ("agent", Kind::OptStr)] {
+                    if let Some(x) = values.get(name) {
+                        set(table, name, kind, x)?;
+                    }
+                }
+                Ok(())
+            }
         }
     })
 }

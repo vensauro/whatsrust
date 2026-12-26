@@ -9,12 +9,13 @@ through the daemon's REST API and adds:
   things up in your chats and writes messages for you.
 - **Drafts**: suggested replies you approve with an *ok* on WhatsApp or in the web UI. Nothing
   goes to a contact without your approval.
-- **WhatsApp commands**: `/resume`, `/digest`, `/ask`, `/fix`... sent from your own WhatsApp,
+- **WhatsApp commands**: `/resume`, `/digest`, `/ask`, `/pr`... sent from your own WhatsApp,
   answered in your own chat ("Message yourself").
 - **Agent jobs**: `/ask` runs a coding agent read-only on a project and returns its answer;
-  `/fix` lets it change the code on a new branch and opens a pull request.
-- **Private chats and videos**: chosen chats are read only by a model on this computer, which
-  also describes the videos you receive.
+  `/pr` lets it change the code on a new branch and opens a pull request; `/do` lets it work
+  right in a folder.
+- **Private chats and videos**: chosen chats, or all of them, are read only by a model on this
+  computer, which also describes the videos you receive.
 - **Web UI** on `http://127.0.0.1:7280`: inbox by project, chat view, digest, jobs, LLM usage,
   audit log and settings.
 
@@ -91,7 +92,7 @@ For a local-only chat:
 - Summaries, requests, drafts and recaps use only the local model. When it is closed, the chat
   waits and is tried again every 2 minutes; it never goes to the cloud. `local.base_url` must be
   on this computer, and proxies and redirects are not followed.
-- Agents (`/ask`, `/fix`, trusted chats, automation 3) are refused: they run in the cloud.
+- Agents (`/ask`, `/pr`, "do #3", trusted chats, automation 3) are refused: they run in the cloud.
 - The assistant in your own chat uses the cloud model, so it does not see the chat, nor what the
   pilot wrote to you about it. `/resume` and `/draft` work. To change a draft, *reply to its message*.
   What you type to the assistant yourself does go to its model. Make your own chat local-only too,
@@ -106,8 +107,8 @@ get a date wrong. `thinking = true` in `[local]` lets it think first, which is m
 and several times slower on the CPU.
 
 `only = true` in `[local]` ("Use only this AI" in Settings) does the same for a whole number: every
-chat, new ones too, and the assistant in your own chat use the local model, and `/ask` and `/fix` are
-refused. No cloud client is created. Turning it off gives each chat back its own choice, so the cloud
+chat, new ones too, and the assistant in your own chat use the local model, and agents
+(`/ask`, `/pr`, `/do`, plans) are refused. No cloud client is created. Turning it off gives each chat back its own choice, so the cloud
 model can then read the recent messages of the others.
 
 With its server on, LM Studio also loads the model by itself when the pilot needs it, on the graphics
@@ -120,7 +121,7 @@ reads it like any other message. Only videos newer than `triage.max_age_hours` a
 new one can take up to `ingest.resync_secs` to be noticed. Something that happens quickly between
 two pictures is missed.
 
-### Agents (for `/ask` and `/fix`)
+### Agents (for `/ask`, `/pr` and `/do`)
 
 Agents are the vendors' own command-line tools, installed and logged in by you:
 
@@ -144,10 +145,10 @@ id = "shop"
 name = "Shop"
 workdir = "C:/code/shop"   # a git repository
 agent = "claude"
-pr = { enabled = true, base = "main", test_command = "npm test" }   # only for /fix
+pr = { enabled = true, base = "main", test_command = "npm test" }   # only for /pr
 ```
 
-`/fix` also needs `git` with push access to `origin` and the GitHub CLI (`gh auth login`).
+`/pr` also needs `git` with push access to `origin` and the GitHub CLI (`gh auth login`).
 
 ## Talking to it
 
@@ -155,7 +156,9 @@ Write in your own chat, or send a voice message there (if the daemon transcribes
 
 - "what did Lise ask this week?", "who is waiting for me?", "who talked about the invoice?"
 - "tell Ana I'll send it tomorrow": it writes the message and shows it to you as a draft.
-- "ask the shop agent if we support PDF export": a read-only agent answers later.
+- "ask the shop agent if we support PDF export", or any question about a plan it showed you: the agent
+  answers later. It gets your exact words, goes on with the last talk about that project (up to a day
+  old) and has the agent's `permissions`, like an `/ask` you type.
 
 It remembers the last two days of that chat. Notes you keep for yourself get no answer. It
 does not see chats with AI off. Each message costs a few LLM calls (six at most) and counts
@@ -195,6 +198,66 @@ itself: check the chat first.
 
 Turn it off, or keep only the drafts you ask for, under `[assistant]` in `pilot.toml` or in Settings.
 
+## Doing a request
+
+*do #3* (or "faz o #3") in your own chat puts the project's agent on request 3 of the list. The
+project is the one of the chat; name another if you need to. The agent first only reads, and comes
+back with one of these:
+
+- **a question for you:** answer it in the chat and the agent goes on where it stopped;
+- **a plan:** what it will create or change in the product itself (content, data, settings), with the
+  final texts and how to undo it. Your *ok* makes it happen, *no* drops it, or say what to change
+  and it plans again;
+- **a code change:** the pilot shows the task and opens a pull request after your *ok* (when
+  "Allow /pr" is on for the project);
+- **a message for the person who asked:** a draft, sent only after your *ok*.
+
+After a plan is carried out you get what changed, how to undo it, and a draft telling the person it is
+ready; sending that draft closes the request.
+
+**A plan changes the real system at once**, with the credentials the agent has (for example a linked
+`.env`). It needs `permissions = "auto"` (or `"full"`) on the project's agent. The agent is told to do only what the
+plan says, to note the old values first and to stop when something does not match, but nothing
+enforces that: read the plan before you answer *ok*, and keep backups. If a job stops halfway, the
+pilot says so and never repeats it by itself.
+
+You can also ask for something that is not on the list ("in Trilhai, rename course 142 to ..."): the
+pilot shows you the task and starts the agent after your *ok*.
+
+The request becomes "in progress". An agent uses its `permissions` here only when the chat is in
+`[[trusted]]`, because the request comes from the contact's words.
+
+## Writing to someone new
+
+"Send the price list to João, +55 77 99999-9999" works even if you never talked to that number: the
+pilot checks that it has WhatsApp and shows you the draft, marked as a first message. Few of these
+are fine; many messages to strangers get numbers banned.
+
+## Files and folders
+
+In your own chat you can also ask for files: "create the folder ana in entregas with a note about the
+banner", "what does notes/prices.txt say?", "delete the old draft". It works only in open folders:
+`requests.files_dir` (`entregas`) and those you add in Settings or as `[[folders]]`:
+
+```toml
+[[folders]]
+id = "notes"
+path = "C:/Users/me/Documents/notes"
+# agent = "codex"      # for /do; default: the first project's agent
+```
+
+- Listing, reading, and creating folders and new text files happen at once. Replacing, adding to,
+  moving or deleting something, and creating a program or script, are shown to you first: *ok* does
+  it, *no* drops it. A file that changed in the meantime is left alone.
+- What is replaced or deleted is kept in `trash` next to `pilot.toml`. Empty it when you like.
+- Only text can be read, up to 2 MB; what is read goes to the LLM. Hidden files (`.env`), keys and
+  links out of the folder are refused, and so is a folder that holds the pilot's own files.
+- For larger tasks, `/do <folder> <task>` lets an agent work right in the folder. You can also ask in
+  plain words; then it waits for your *ok*. The result lists the files that changed, checked by the
+  pilot itself. There is no copy and no undo. The agent never gets `auto` or `full` permissions here: claude and agy
+  can only edit files, codex runs in its sandbox and may read files elsewhere on this computer.
+  Hidden files are off limits by instruction only.
+
 ## Commands
 
 Send them from your own WhatsApp, in any chat. Replies come to your own chat.
@@ -212,14 +275,15 @@ Send them from your own WhatsApp, in any chat. Replies come to your own chat.
 | `/tag <chat> <project\|none>` | set a chat's project; in a chat: `/tag <project>` |
 | `/ask <project> <question>` | read-only agent answer; in a chat the answer is also saved as a draft |
 | `/ask #<job> <question>` | follow up on an answer |
-| `/fix <project> <change>` | agent changes the code on a new branch and opens a PR |
+| `/pr <project> <change>` | agent changes the code on a new branch and opens a PR (was `/fix`, which still works) |
+| `/do <folder> <task>`, `/do` | agent works right in an open folder, no branch or PR; list the folders (owner only) |
 | `/jobs`, `/cancel <job>` | recent jobs; stop one |
 | `/help` | the list |
 
 Other people can run commands only if they are listed in `[[senders]]` with the commands
 they may use in `allow`. Messages from anyone else are never treated as commands.
 
-The same actions (ask, fix, drafts, project tags, recap) are available in the web UI.
+The same actions (ask, pr, do, drafts, project tags, recap) are available in the web UI.
 
 ## Automation levels
 
@@ -254,19 +318,22 @@ projects = ["trilhai", "iflowlab"]
 ```
 
 A project can span several repositories: set `workdir` to their parent folder and list them
-in `repos = ["backend", "frontend"]`. Each job then gets a folder with one worktree per repo
-(`/fix` is not available for such projects).
+in `repos = ["backend", "frontend"]`. Each job then gets a folder with one worktree per repo.
+`/pr` opens one pull request for each repo that changed; `pr.base` is the same for all, and
+`pr.test_command` runs in the parent folder (`cd backend && npm test`).
 
 ### Projects in WSL
 
 For a project that lives in WSL, set `wsl = true` and give `workdir` as its
-`\\wsl.localhost\<distro>\...` path. Each `/ask` job then runs inside the distro:
+`\\wsl.localhost\<distro>\...` path. Each `/ask` and `/pr` job then runs inside the distro:
 
 - the distro's own git makes the throwaway worktree under `jobs.wsl_worktree_dir`
   (default `/tmp/whatsrust-pilot-jobs`);
 - the agent CLI starts through `wsl.exe` and your login shell, so it is the Linux install of
   the CLI, logged in inside WSL, with your Linux tools on `PATH`. It runs under `timeout`, and
   cancel stops the Linux process too;
+- `/pr` also uses the distro's git and `gh`, with the logins you have there, and runs
+  `test_command` in the same login shell;
 - `link = ["node_modules", ".env"]` symlinks those paths from your working copy into the
   worktree, so the agent can run the project's own scripts. With `repos`, link per repo
   (`"backend/.env"`). Cleanup removes the links, never what they point to.
@@ -281,39 +348,62 @@ link = ["node_modules", ".env"]
 agent = "claude"
 ```
 
-A linked `.env` gives the agent your real credentials: with `full_access` it will use them
-(databases, APIs). Prefer a `.env` with a read-only database user. `/fix` does not run in
-WSL yet.
+A linked `.env` gives the agent your real credentials: with `auto` or `full` permissions it will use them
+(databases, APIs). Use a `.env` with a read-only database user if agents should never change data. In `/pr` jobs a linked file is a
+copy, so an edit does not reach yours, but the credentials in it are the real ones, also for
+`test_command`. The pilot refuses to push a change that includes a linked path; it cannot notice a
+secret copied into another file, so read the pull request.
 
-### Full access (opt-in)
+### Permissions
 
-By default `/ask` agents only read files. Antigravity, for example, cannot run any command
-headless and often stops early. `full_access = true` on an agent starts it without the CLI's
-permission checks: `--dangerously-skip-permissions` for agy and claude,
-`--dangerously-bypass-approvals-and-sandbox` for codex. The agent can then run commands to
-look things up (git history, scripts, data queries). This applies only to jobs you start
-(UI or your own WhatsApp) and to automatic jobs for trusted chats. A contact's own `/ask`
-command never gets it.
+`permissions` on an agent says what it may do in the jobs you start (UI or your own WhatsApp) and in
+automatic jobs for trusted chats. Everything else, such as a contact's own `/ask`, only reads.
 
-The agent then runs as your Windows user, with your git, gh and SSH logins and network
-access. The prompt tells it not to change anything and treats the contact's messages as data,
-but nothing enforces that. Only enable it for contacts you trust not to try to steer the
+| Value | The agent | Flags |
+|---|---|---|
+| `"read"` (default) | only reads files | |
+| `"auto"` | runs commands; the CLI's own auto mode decides which are safe and refuses the rest | claude `--permission-mode auto`, agy `--mode auto`, codex `--approvals-reviewer auto-review` |
+| `"full"` | runs anything, no checks | claude and agy `--dangerously-skip-permissions`, codex `--dangerously-bypass-approvals-and-sandbox` |
+
+`auto` and `full` let the agent look things up (git history, scripts, data queries) and carry out a
+plan you approved ([Doing a request](#doing-a-request)). Prefer `auto`; when it refuses a step, the
+pilot's message names it (🔒). `full_access = true` is the older way to write `permissions = "full"`.
+The setting is only in `pilot.toml`, not on the Settings page.
+
+- agy's auto mode works in WSL projects; on Windows itself it needs Windows 11 24H2 or later.
+- codex needs a version with `--approvals-reviewer` (0.180 has it), also inside WSL.
+
+In both the agent runs as your user, with your git, gh and SSH logins and network access. The prompt
+tells it what not to change and treats the contact's messages as data, but auto mode is a safety
+check, not a guarantee, and `full` has none. Only trust chats of people who will not try to steer the
 agent.
 
 ## How jobs run
 
-- Every job runs in a throwaway `git worktree` under `jobs.worktree_dir`, never in your
-  checkout. `/ask` worktrees are detached at `HEAD`; the agent has read-only access.
-- `/fix` creates `pilot/<job>-<slug>` from `origin/<base>`, lets the agent edit it with
+- `/ask` and `/pr` jobs run in a throwaway `git worktree` under `jobs.worktree_dir`, never in your
+  checkout; `/do` works right in the folder. `/ask` worktrees are detached at `HEAD`; the agent has read-only access.
+- `/pr` creates `pilot/<job>-<slug>` from `origin/<base>`, lets the agent edit it with
   access to the files and to `test_command` only, runs `test_command`, commits, pushes the
   branch and runs `gh pr create`. If the tests fail the PR is a draft. The pilot never
   pushes to the base branch and never merges.
-- At most `jobs.max_concurrent` jobs run at once, and one `/fix` per project. A job waiting
+- At most `jobs.max_concurrent` jobs run at once, one `/pr` per project and one `/do` per folder. A job waiting
   more than 10 minutes is flagged in the UI.
 - A failed or cancelled job can be retried from its page; the copy uses the project's
   current agent.
 
 ## Web UI
+
+The sources are in `web/` (Svelte 5, TypeScript, Vite). `web/dist` is the committed build that
+goes into the binary, so building the pilot needs no Node.js; the run scripts rebuild it when
+Node.js is installed. To change the UI, in `crates/whatsrust-pilot/web`:
+
+```
+npm ci
+npm run dev      # live reload, against the pilot on 127.0.0.1:7280 (PILOT_URL): sends are real
+npm run check    # types
+npm test
+npm run build    # updates dist/, commit it with the sources
+```
 
 `pilot.bind` defaults to `127.0.0.1:7280`. Without `pilot.ui_token_env` there is no login,
 so the UI must stay on loopback. To listen on another address, set `pilot.ui_token_env` to
@@ -321,7 +411,7 @@ a variable holding a token and open the UI once with `/?token=<token>`; it then 
 cookie. The UI rejects requests with a foreign
 `Host` header (DNS rebinding) and POSTs without its own header (CSRF).
 
-**Settings** edits projects, senders, agents and the `[llm]`, `[triage]`, `[assistant]`, `[morning]`, `[requests]` and `[jobs]`
+**Settings** edits projects, folders, senders, agents and the `[llm]`, `[triage]`, `[assistant]`, `[morning]`, `[requests]` and `[jobs]`
 sections, saving to `pilot.toml` with comments kept. A change is validated before it is
 written. `[pilot]` and agent `command` lines can only be changed in the file.
 
@@ -333,7 +423,7 @@ failed to send in the last 24 hours.
 
 - Contact messages are untrusted text. Prompts mark them as such, and agents only run for
   you or allowlisted senders.
-- `/ask` agents have read-only tools, unless the agent has `full_access` (see above); `/fix`
+- `/ask` agents have read-only tools, unless the agent has `auto` or `full` permissions (see above); `/pr`
   agents can edit files and run only the test command, inside the job's worktree. Web access
   is disabled for Claude.
 - API keys come from the environment or `.env`, never from `pilot.toml`. The UI never shows

@@ -50,7 +50,7 @@ pub fn split_unc(path: &Path) -> Option<WslPath> {
 }
 
 /// `wsl.exe -d <distro> --cd <dir> --exec <program> <args>`: no shell in between.
-fn command(distro: &str, dir: &str, program: &str, args: &[&str]) -> Command {
+pub fn command(distro: &str, dir: &str, program: &str, args: &[&str]) -> Command {
     let mut cmd = Command::new("wsl.exe");
     cmd.args(["-d", distro, "--cd", dir, "--exec", program]).args(args).stdin(Stdio::null());
     crate::jobs::no_window(&mut cmd);

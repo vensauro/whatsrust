@@ -146,7 +146,7 @@ impl Triage {
                 }
                 let instruction = format!("Change this reply: \"{}\"\nWhat to change: {text}", d.text);
                 let new = self.draft(&d.chat_jid, Some(&instruction), "llm:command")?;
-                return Ok(crate::assistant::Answer { reply: String::new(), drafts: vec![new.id] });
+                return Ok(crate::assistant::Answer { reply: String::new(), drafts: vec![new.id], file_changes: None });
             }
         }
         if let (false, Some(reason)) = (local, self.over_budget(&cfg)?) {

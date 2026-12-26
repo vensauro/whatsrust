@@ -14,7 +14,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 /// Commands a sender can be allowed to run.
-pub const COMMANDS: &[&str] = &["resume", "digest", "draft", "ask", "fix", "tag", "jobs", "cancel"];
+pub const COMMANDS: &[&str] = &["resume", "digest", "draft", "ask", "pr", "tag", "jobs", "cancel"];
 
 /// Agent adapters the pilot knows how to drive.
 pub const AGENT_KINDS: &[&str] = &["claude", "codex", "agy", "generic"];
@@ -35,6 +35,9 @@ pub struct Config {
     pub senders: Vec<Sender>,
     #[serde(default)]
     pub projects: Vec<Project>,
+    /// Folders open to the assistant's file tools and to `/do`, besides `requests.files_dir`.
+    #[serde(default)]
+    pub folders: Vec<Folder>,
     #[serde(default)]
     pub agents: Vec<Agent>,
     /// Contacts and groups the pilot acts on by itself: each request is routed to one of
@@ -304,7 +307,7 @@ pub struct Project {
     pub repos: Vec<PathBuf>,
     /// Run agent jobs inside WSL: `workdir` is a `\\wsl.localhost\<distro>\...` path, the
     /// worktrees are made by the distro's git under `jobs.wsl_worktree_dir` and the agent CLI
-    /// runs there (its Linux install and login). `/ask` only.
+    /// runs there (its Linux install and login).
     #[serde(default)]
     pub wsl: bool,
     /// Paths inside `workdir` linked (symlinks, not copies) into every job checkout, e.g.
@@ -326,7 +329,7 @@ pub struct Project {
     /// 0 = store only, 1 = tag + summary, 2 = + drafts, 3 = + read-only agent answers.
     #[serde(default = "default_automation")]
     pub automation: u8,
-    /// Agent id used for `/ask` and `/fix`.
+    /// Agent id used for `/ask` and `/pr`.
     #[serde(default)]
     pub agent: Option<String>,
     #[serde(default)]
@@ -351,6 +354,29 @@ impl Default for PrSettings {
     }
 }
 
+/// What an agent may do in the jobs the owner asked for and in those of `[[trusted]]` chats.
+/// Every other job is read-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Permissions {
+    /// Read files only.
+    Read,
+    /// The CLI's own auto mode decides, command by command, what is safe to run.
+    Auto,
+    /// No permission checks at all.
+    Full,
+}
+
+impl Permissions {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Auto => "auto",
+            Self::Full => "full",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Agent {
@@ -367,12 +393,33 @@ pub struct Agent {
     /// Use an API key from this environment variable instead of the CLI's own login.
     #[serde(default)]
     pub api_key_env: Option<String>,
-    /// Run `/ask` jobs without the CLI's permission checks (agy and claude
-    /// `--dangerously-skip-permissions`, codex `--dangerously-bypass-approvals-and-sandbox`),
-    /// so the agent can run shell commands to look things up. Applies only to jobs the owner
-    /// asked for and to `[[trusted]]` chats; everything else stays read-only. Off by default.
+    /// Lets the agent run commands to look things up and to carry out approved plans; see
+    /// [`Agent::permissions`] for the value in force.
+    #[serde(default)]
+    pub permissions: Option<Permissions>,
+    /// Older way to write `permissions = "full"`; ignored when `permissions` is set.
     #[serde(default)]
     pub full_access: bool,
+}
+
+impl Agent {
+    pub fn permissions(&self) -> Permissions {
+        let old = if self.full_access { Permissions::Full } else { Permissions::Read };
+        self.permissions.unwrap_or(old)
+    }
+}
+
+/// A folder of the owner where the assistant can list, read and create files, and an agent can
+/// work with `/do`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Folder {
+    pub id: String,
+    /// Relative paths start at the config file's folder.
+    pub path: PathBuf,
+    /// Agent for `/do`; default: the agent of the first project that is not in WSL.
+    #[serde(default)]
+    pub agent: Option<String>,
 }
 
 /// A contact or group the owner trusts: the pilot routes each request in it to one of
@@ -393,7 +440,7 @@ pub struct Trusted {
     pub notify: bool,
 }
 
-/// Agent jobs (`/ask`, `/fix`): where their throwaway git worktrees live and how many run at once.
+/// Agent jobs (`/ask`, `/pr`, `/do`): where their throwaway git worktrees live and how many run at once.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobsSection {
@@ -407,7 +454,7 @@ pub struct JobsSection {
     /// Time limit of a read-only `/ask` job (also capped by the agent's `timeout_secs`).
     #[serde(default = "default_ask_timeout")]
     pub ask_timeout_secs: u64,
-    /// Time limit of a write `/fix` job, agent run and tests together (also capped by the
+    /// Time limit of a `/pr` or `/do` job, agent run and tests together (also capped by the
     /// agent's `timeout_secs`).
     #[serde(default = "default_fix_timeout")]
     pub fix_timeout_secs: u64,
@@ -584,6 +631,9 @@ fn default_max_daily_usd() -> f64 {
 fn default_automation() -> u8 {
     1
 }
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
 fn default_base_branch() -> String {
     "main".into()
 }
@@ -606,6 +656,9 @@ impl Config {
         if cfg.requests.files_dir.is_relative() {
             cfg.requests.files_dir = base.join(&cfg.requests.files_dir);
         }
+        for f in cfg.folders.iter_mut().filter(|f| f.path.is_relative()) {
+            f.path = base.join(&f.path);
+        }
         if let Some(dir) = cfg.jobs.worktree_dir.as_mut().filter(|d| d.is_relative()) {
             *dir = base.join(&*dir);
         }
@@ -616,7 +669,11 @@ impl Config {
 
     /// Parse and run the checks that don't touch the filesystem.
     pub fn parse(raw: &str) -> Result<Self> {
-        let cfg: Config = toml::from_str(raw)?;
+        let mut cfg: Config = toml::from_str(raw)?;
+        // The old name of /pr.
+        for command in cfg.senders.iter_mut().flat_map(|s| s.allow.iter_mut()).filter(|c| *c == "fix") {
+            *command = "pr".into();
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -736,11 +793,27 @@ impl Config {
             if a.kind == "generic" && a.command.is_none() {
                 errors.push(format!("agents {:?}: kind \"generic\" needs a command", a.id));
             }
+            if a.kind == "generic" && a.permissions == Some(Permissions::Auto) {
+                errors.push(format!("agents {:?}: kind \"generic\" has no auto mode", a.id));
+            }
+        }
+
+        let mut folder_ids = HashSet::new();
+        for f in &self.folders {
+            if !valid_id(&f.id) {
+                errors.push(format!("folders: id {:?} must be non-empty and use only a-z, 0-9, - or _", f.id));
+            }
+            if !folder_ids.insert(f.id.to_ascii_lowercase()) {
+                errors.push(format!("folders: duplicate id {:?}", f.id));
+            }
+            if let Some(agent) = f.agent.as_deref().filter(|a| !agent_ids.contains(a)) {
+                errors.push(format!("folders {:?}: agent {agent:?} is not defined in [[agents]]", f.id));
+            }
         }
 
         let mut project_ids = HashSet::new();
         for p in &self.projects {
-            if p.id.is_empty() || !p.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            if !valid_id(&p.id) {
                 errors.push(format!("projects: id {:?} must be non-empty and use only a-z, 0-9, - or _", p.id));
             }
             if !project_ids.insert(p.id.as_str()) {
@@ -784,9 +857,6 @@ impl Config {
                     ));
                 }
             }
-            if p.pr.enabled && !p.repos.is_empty() {
-                errors.push(format!("projects {:?}: pr.enabled is not supported with repos", p.id));
-            }
             for l in &p.link {
                 if l.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
                     errors.push(format!(
@@ -799,17 +869,12 @@ impl Config {
             if !p.link.is_empty() && !p.wsl {
                 errors.push(format!("projects {:?}: link is only supported with wsl = true", p.id));
             }
-            if p.wsl {
-                if crate::wsl::split_unc(&p.workdir).is_none() {
-                    errors.push(format!(
-                        "projects {:?}: wsl = true needs a workdir like \\\\wsl.localhost\\<distro>\\home\\... (got {})",
-                        p.id,
-                        p.workdir.display()
-                    ));
-                }
-                if p.pr.enabled {
-                    errors.push(format!("projects {:?}: pr.enabled (/fix) is not supported with wsl yet", p.id));
-                }
+            if p.wsl && crate::wsl::split_unc(&p.workdir).is_none() {
+                errors.push(format!(
+                    "projects {:?}: wsl = true needs a workdir like \\\\wsl.localhost\\<distro>\\home\\... (got {})",
+                    p.id,
+                    p.workdir.display()
+                ));
             }
         }
         let wdir = &self.jobs.wsl_worktree_dir;
@@ -848,6 +913,17 @@ impl Config {
 
     fn validate_paths(&self) -> Result<()> {
         let mut errors = Vec::new();
+        for f in &self.folders {
+            if !f.path.is_dir() {
+                errors.push(format!("folders {:?}: {} does not exist", f.id, f.path.display()));
+            } else if crate::folders::holds_pilot(self, &f.path) {
+                errors.push(format!(
+                    "folders {:?}: {} holds the pilot's own files (pilot.toml or pilot.db); pick a folder inside it",
+                    f.id,
+                    f.path.display()
+                ));
+            }
+        }
         for p in &self.projects {
             if !p.workdir.is_dir() {
                 errors.push(format!("projects {:?}: workdir {} does not exist", p.id, p.workdir.display()));
@@ -879,7 +955,7 @@ impl Config {
                     p.id
                 ));
             }
-            if p.pr.enabled && !p.workdir.join(".git").exists() {
+            if p.pr.enabled && p.repos.is_empty() && !p.workdir.join(".git").exists() {
                 errors.push(format!(
                     "projects {:?}: pr.enabled but {} is not a git repository",
                     p.id,
@@ -948,6 +1024,29 @@ impl Config {
         self.projects.iter().find(|p| p.id == id)
     }
 
+    /// The folders the pilot may work in: `[[folders]]` and the one with files to send.
+    pub fn open_folders(&self) -> Vec<Folder> {
+        let mut out = self.folders.clone();
+        let files = &self.requests.files_dir;
+        let name = files.file_name().and_then(|n| n.to_str()).filter(|n| valid_id(n)).unwrap_or("files");
+        let taken = out.iter().any(|f| f.id.eq_ignore_ascii_case(name) || f.path == *files);
+        if !taken && !crate::folders::holds_pilot(self, files) {
+            out.push(Folder { id: name.to_string(), path: files.clone(), agent: None });
+        }
+        out
+    }
+
+    /// The agent `/do` uses in `folder`.
+    pub fn folder_agent(&self, folder: &Folder) -> Option<String> {
+        let of_project = || self.projects.iter().filter(|p| !p.wsl).find_map(|p| p.agent.clone());
+        folder.agent.clone().or_else(of_project).or_else(|| self.agents.first().map(|a| a.id.clone()))
+    }
+
+    /// Where replaced and deleted files are kept.
+    pub fn trash_dir(&self) -> PathBuf {
+        self.base_dir.join("trash")
+    }
+
     /// The project that lists this chat in `chats`, if any.
     pub fn project_for_chat(&self, chat_jid: &str) -> Option<&Project> {
         self.projects.iter().find(|p| p.chats.iter().any(|c| same_user(c, chat_jid)))
@@ -958,12 +1057,13 @@ impl Config {
         self.trusted.iter().find(|t| same_user(&t.jid, chat_jid))
     }
 
-    /// May a job use an agent's `full_access`? Only when the owner asked (UI or their own
+    /// May a job use an agent's `permissions` beyond reading? Only when the owner asked (UI or their own
     /// WhatsApp) or the pilot queued it for a trusted chat; never for a contact's command.
     pub fn full_access_allowed(&self, requested_by: &str, chat_jid: Option<&str>) -> bool {
         match requested_by {
             "ui" => true,
-            "auto" => chat_jid.is_some_and(|c| self.trusted(c).is_some()),
+            // `request`: the owner started it, but the text comes from the contact's messages.
+            "auto" | "request" => chat_jid.is_some_and(|c| self.trusted(c).is_some()),
             other => other.strip_prefix("whatsapp:").is_some_and(|j| self.is_owner(j)),
         }
     }
@@ -1317,7 +1417,14 @@ workdir = \".\"
         let cfg = Config::parse(&ok).unwrap();
         let t = cfg.trusted("5571:3@s.whatsapp.net").unwrap();
         assert!(t.auto_answer && t.notify);
-        assert!(cfg.agents[0].full_access);
+        assert_eq!(cfg.agents[0].permissions(), Permissions::Full, "the older setting still works");
+        let with = |p: &str| Config::parse(&ok.replace("full_access = true", p)).map(|c| c.agents[0].permissions());
+        assert_eq!(with("").unwrap(), Permissions::Read);
+        assert_eq!(with("permissions = \"auto\"").unwrap(), Permissions::Auto);
+        assert_eq!(with("full_access = true\npermissions = \"auto\"").unwrap(), Permissions::Auto);
+        assert!(with("permissions = \"always\"").is_err());
+        let generic = "[[agents]]\nid = \"g\"\nkind = \"generic\"\ncommand = \"x\"\npermissions = \"auto\"";
+        assert!(Config::parse(&format!("{base}\n{generic}")).unwrap_err().to_string().contains("no auto mode"));
         assert_eq!(cfg.projects[0].repos.len(), 2);
 
         assert!(cfg.full_access_allowed("ui", None));
@@ -1349,7 +1456,9 @@ workdir = \".\"
         let err = |extra: &str| Config::parse(&project(extra)).unwrap_err().to_string();
         assert!(err("link = [\".env\"]").contains("only supported with wsl"));
         assert!(err("wsl = true\nlink = [\"../x\"]").contains("relative path inside workdir"));
-        assert!(err("wsl = true\nagent = \"a\"\npr = { enabled = true }").contains("not supported with wsl"));
+        let agent = "[[agents]]\nid = \"a\"\nkind = \"claude\"";
+        let pr = project(&format!("wsl = true\nagent = \"a\"\npr = {{ enabled = true }}\n{agent}"));
+        assert!(Config::parse(&pr).unwrap().projects[0].pr.enabled);
         let windows =
             format!("{MINIMAL}\n[[projects]]\nid = \"app\"\nname = \"App\"\nworkdir = \"C:/code/app\"\nwsl = true\n");
         assert!(Config::parse(&windows).unwrap_err().to_string().contains("wsl.localhost"));

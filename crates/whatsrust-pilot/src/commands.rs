@@ -21,6 +21,7 @@ use tracing::{info, warn};
 use crate::agenda;
 use crate::approvals;
 use crate::assist::{self, display_name, ChatMatch};
+use crate::assistant::Answer;
 use crate::config::{same_user, Config, ConfigHandle};
 use crate::db::{now_secs, AiMode, ChatRow, Db, Message, ProjectSource, Source};
 use crate::http::DaemonClient;
@@ -28,7 +29,7 @@ use crate::jobs::Request;
 use crate::requests;
 use crate::triage::Triage;
 
-/// Commands the router runs. `/ai` is not in `config::COMMANDS`: only the owner may use it.
+/// Commands the router runs. Those not in `config::COMMANDS` (`/ai`, `/do`...) are the owner's only.
 const RUNNABLE: &[&str] = &[
     "help",
     "resume",
@@ -42,7 +43,8 @@ const RUNNABLE: &[&str] = &[
     "tag",
     "ai",
     "ask",
-    "fix",
+    "pr",
+    "do",
     "jobs",
     "cancel",
 ];
@@ -181,9 +183,9 @@ pub fn send_bot_message(
         }
     };
     db.add_bot_message(&id, jid)?;
-    // It can quote a local-only chat, unless the cloud assistant or the owner wrote it.
+    // It can quote a local-only chat, unless the owner, the cloud assistant or an agent wrote it.
     if db.chat(jid)?.is_some_and(|c| c.ai_local)
-        || (!matches!(origin, "assistant" | "reminder") && db.has_local_chats()?)
+        || (!matches!(origin, "assistant" | "reminder" | "job" | "files") && db.has_local_chats()?)
     {
         db.mark_private(&id)?;
     }
@@ -218,9 +220,13 @@ impl Commands {
 
     /// Run a command message if allowed. Returns the reply sent to the self-chat, if any.
     pub fn handle(&mut self, m: &CommandMsg) -> Result<Option<String>> {
-        let Some((cmd, args)) = parse(&m.text) else {
+        let Some((mut cmd, args)) = parse(&m.text) else {
             return self.converse(m);
         };
+        // The old name still works.
+        if cmd == "fix" {
+            cmd = "pr".into();
+        }
         if now_secs() - m.timestamp > MAX_AGE_SECS {
             return Ok(None);
         }
@@ -294,30 +300,37 @@ impl Commands {
         }
 
         let result = match approvals::parse_verdict(&m.text) {
-            Some(v) => approvals::decide(db, &cfg, self.outbox.as_ref(), m, v),
+            Some(v) => match crate::folders::decide(db, &cfg, m, v) {
+                Ok(None) => approvals::decide(db, &cfg, self.outbox.as_ref(), m, v),
+                answered => answered,
+            },
             None => Ok(None),
         };
         // The answer to a draft can quote its chat; the assistant's own words cannot.
         let origin = if matches!(result, Ok(None)) { "assistant" } else { "approval" };
         let result = match result {
-            Ok(Some(text)) => Ok((text, Vec::new())),
+            Ok(Some(text)) => Ok(Answer { reply: text, ..Default::default() }),
             Ok(None) => {
                 let quoted = match m.reply_to.as_deref() {
                     Some(id) => db.draft_by_offer(id)?.map(|d| d.id),
                     None => None,
                 };
-                self.triage.converse(&m.message_id, &m.text, quoted).map(|a| (a.reply, a.drafts))
+                match crate::folders::ask_again(self.triage.db_mut(), m)? {
+                    Some(id) => Ok(Answer { file_changes: Some(id), ..Default::default() }),
+                    None => self.triage.converse(&m.message_id, &m.text, quoted),
+                }
             }
             Err(e) => Err(e),
         };
-        let (status, body, drafts) = match result {
-            Ok((text, drafts)) => ("done", text, drafts),
-            Err(e) => ("error", format!("⚠️ {e:#}"), Vec::new()),
+        let (status, answer) = match result {
+            Ok(a) => ("done", a),
+            Err(e) => ("error", Answer { reply: format!("⚠️ {e:#}"), ..Default::default() }),
         };
+        let Answer { reply: body, drafts, file_changes } = answer;
 
         let outbox = self.outbox.as_ref();
         let db = self.triage.db_mut();
-        if body.is_empty() && drafts.is_empty() {
+        if body.is_empty() && drafts.is_empty() && file_changes.is_none() {
             // A note to self: leave it to triage, like any other.
             db.unclaim_command(&m.message_id)?;
             return Ok(None);
@@ -330,6 +343,11 @@ impl Commands {
         for id in &drafts {
             if let Err(e) = approvals::offer(db, &cfg, outbox, *id) {
                 warn!(draft = id, error = %format!("{e:#}"), "could not show the draft to the owner");
+            }
+        }
+        if let Some(id) = file_changes {
+            if let Err(e) = crate::folders::offer(db, &cfg, outbox, id) {
+                warn!(changes = id, error = %format!("{e:#}"), "could not show the file changes to the owner");
             }
         }
         db.finish_command(&m.message_id, status, Some(&body))?;
@@ -471,7 +489,28 @@ impl Commands {
                 })
             }
             "ask" => self.ask(args, m),
-            "fix" => self.fix(args, m),
+            "pr" => self.pr(args, m),
+            "do" => {
+                let (folder, task) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+                if task.trim().is_empty() {
+                    let open: Vec<String> = cfg.open_folders().iter().map(crate::folders::describe).collect();
+                    bail!("usage: /do <folder> <task>\n\nOpen folders:\n{}", open.join("\n"));
+                }
+                let me = cfg.self_chat();
+                let req = Request {
+                    project: Some(folder),
+                    question: task,
+                    chat_jid: None,
+                    requested_by: &format!("whatsapp:{me}"),
+                    notify_jid: Some(&me),
+                    parent: None,
+                };
+                let id = crate::folders::enqueue(self.triage.db_mut(), &cfg, &req)?;
+                Ok(format!(
+                    "Job #{id} queued: an agent will work right in {folder}, with no branch or pull request. The \
+                     result and the list of changed files come here. /cancel {id} to stop."
+                ))
+            }
             "morning" => {
                 let text = agenda::morning(self.triage.db(), &cfg)?;
                 Ok(text.unwrap_or_else(|| "Nothing is waiting for you.".into()))
@@ -525,7 +564,8 @@ impl Commands {
                             _ => "⚠️",
                         };
                         let q: String = j.question.chars().take(60).collect();
-                        format!("{icon} #{} {} · {}: {q}", j.id, j.status, j.project_id)
+                        let name = crate::jobs::command_name(&j.kind);
+                        format!("{icon} #{} /{name} {} · {}: {q}", j.id, j.status, j.project_id)
                     })
                     .collect();
                 Ok(format!("{}\n\nDetails: http://{}/#/jobs", lines.join("\n"), cfg.pilot.bind))
@@ -622,10 +662,10 @@ impl Commands {
         Ok(format!("Job #{id} queued: {agent} will look at {project}{about}. The answer comes here{draft}. /cancel {id} to stop."))
     }
 
-    /// `/fix <project> <task>`, or `/fix <task>` in a chat tagged with a project (the chat is
+    /// `/pr <project> <task>`, or `/pr <task>` in a chat tagged with a project (the chat is
     /// context). Queues a write job; the result is a pull request, reported to the self-chat.
-    fn fix(&mut self, args: &str, m: &CommandMsg) -> Result<String> {
-        const USAGE: &str = "usage: /fix <project> <what to change>";
+    fn pr(&mut self, args: &str, m: &CommandMsg) -> Result<String> {
+        const USAGE: &str = "usage: /pr <project> <what to change>";
         let cfg = self.cfg.current();
         let sender = if m.from_me { cfg.self_chat() } else { m.sender_jid.clone() };
         let requested_by = format!("whatsapp:{sender}");
@@ -752,14 +792,14 @@ fn parse_digest_args(args: &str) -> Result<(Option<String>, i64)> {
 }
 
 const HELP: &str = "\
-Just write here, no command needed: \"what did Ana ask this week?\", \"tell Ana I'll send it tomorrow\", \"remind me at 5pm to call Bia\".
+Just write here, no command needed: \"what did Ana ask this week?\", \"tell Ana I'll send it tomorrow\", \"remind me at 5pm to call Bia\", \"create the folder ana with a note in it\".
 When a draft comes: *ok* sends it, *no* drops it, or say what to change.
 
 Commands (replies come here, to your own chat):
 /resume <chat> — summary and open items of a chat (name or number). In a chat: /resume
 /digest [project|unassigned] [24h|3d] — what happened, chats that need you first
 /draft <chat>: <instruction> — draft a reply for you to approve. In a chat: /draft <instruction>
-/requests — what people asked you for; /requests doing|done|drop <number> changes one, /requests all adds the closed ones
+/requests — what people asked you for; /requests doing|done|drop <number> changes one, /requests all adds the closed ones; write *do #3* and an agent works on number 3: it shows you its plan and does it after your ok
 /reminders — what you asked to be reminded of; /reminders cancel <number> drops one
 /morning — the morning summary, now
 /tag <chat> <project|none> — set a chat's project. In a chat: /tag <project>
@@ -767,7 +807,8 @@ Commands (replies come here, to your own chat):
 /ai off <chat> — keep AI out of a chat; /ai on <chat> undoes it, /ai lists them
 /ask <project> <question> — a coding agent reads the project (read-only) and answers here. In a chat: /ask <question>, the answer is also saved as a draft
 /ask #<job> <question> — follow up on a job's answer
-/fix <project> <what to change> — a coding agent changes the project on a new branch and opens a pull request for you to review. In a chat: /fix <what to change>
+/do <folder> <task> — an agent works right in one of your open folders, no branch or pull request; /do lists them
+/pr <project> <what to change> — a coding agent changes the project on a new branch and opens a pull request for you to review (was /fix). In a chat: /pr <what to change>
 /jobs — recent agent jobs; /cancel <job> — stop one
 /help — this list
 Nothing is ever sent to your contacts without your ok.";

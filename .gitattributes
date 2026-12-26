@@ -1,0 +1,2 @@
+# Built by npm run build: kept byte for byte.
+crates/whatsrust-pilot/web/dist/** -text linguist-generated

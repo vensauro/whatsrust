@@ -16,7 +16,7 @@
 &nbsp;
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=for-the-badge)](LICENSE)
 &nbsp;
-[![58 API Endpoints](https://img.shields.io/badge/API-58_endpoints-green?style=for-the-badge)](https://github.com/199-biotechnologies/whatsrust#api)
+[![59 API Endpoints](https://img.shields.io/badge/API-59_endpoints-green?style=for-the-badge)](https://github.com/199-biotechnologies/whatsrust#api)
 &nbsp;
 [![33 MCP Tools](https://img.shields.io/badge/MCP-33_tools-blueviolet?style=for-the-badge)](https://github.com/199-biotechnologies/whatsrust#mcp-server-for-ai-agents)
 &nbsp;
@@ -47,7 +47,7 @@ We needed WhatsApp inside agent software and got tired of babysitting a Node sid
 | **Memory usage** | ~50-120 MB idle | **~15 MB** |
 | **Dependencies** | `npm install` + hope | `cargo build` |
 | **Crash recovery** | Roll your own | SQLite-backed queue + per-message backoff |
-| **API** | None built-in | **58 REST endpoints** + CLI + MCP server |
+| **API** | None built-in | **59 REST endpoints** + CLI + MCP server |
 | **Status/stories** | DIY | Text, image, video, revoke -- all built in |
 | **Chat management** | Manual API calls | **12 operations** (pin, mute, archive, star...) |
 | **Group management** | Manual | **12 methods**, full CRUD |
@@ -185,7 +185,7 @@ Output:
 
 ## API
 
-58 REST endpoints on `localhost:7270`. JSON in, JSON out. No framework -- raw TCP for minimal overhead.
+59 REST endpoints on `localhost:7270`. JSON in, JSON out. No framework -- raw TCP for minimal overhead.
 
 ### Messaging
 

@@ -3,8 +3,8 @@
     Build and run whatsrust-pilot, with the variables from `.env` loaded.
 
 .DESCRIPTION
-    The web UI (HTML/JS/CSS) is embedded in the binary, so the pilot must be rebuilt to pick
-    up UI changes; this script always builds first (unless -NoBuild).
+    The web UI (Svelte, crates\whatsrust-pilot\web) is embedded in the binary, so both must be
+    rebuilt to pick up UI changes; this script always builds them first (unless -NoBuild).
     With -Instance <name>, runs in Documents\whatsrust-instances\<name>, with that folder's
     pilot.toml (unless -Config) and .env; -Restart stops only that instance's pilot.
     To run the daemon and the pilot together, use run.ps1.
@@ -33,6 +33,7 @@ Set-RunDefaults $instanceDir
 Stop-RepoProcess 'whatsrust-pilot' $Restart $instanceDir
 
 if (-not $NoBuild) {
+    Build-WebUi
     & cargo build -p whatsrust-pilot
     if ($LASTEXITCODE -ne 0) { Write-Host 'Build failed.' -ForegroundColor Red; exit $LASTEXITCODE }
 }

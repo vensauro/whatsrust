@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 14;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS messages (
@@ -140,11 +140,28 @@ ALTER TABLE jobs ADD COLUMN pr_url TEXT;
 ALTER TABLE jobs ADD COLUMN test_status TEXT;   -- passed | failed | none
 ";
 
-const SCHEMA_V12: &str = "
+const SCHEMA_V14: &str = "
 ALTER TABLE chats ADD COLUMN ai_local INTEGER NOT NULL DEFAULT 0;     -- 1 = only the model on this computer may read this chat
 ALTER TABLE messages ADD COLUMN video_tries INTEGER NOT NULL DEFAULT 0; -- failed attempts to describe the video
 -- Messages of the owner's own chat that can quote a local-only chat: never shown to a cloud model.
 CREATE TABLE private_messages (message_id TEXT PRIMARY KEY);
+";
+
+const SCHEMA_V13: &str = "
+-- The client request a job works on (\"do #3\").
+ALTER TABLE jobs ADD COLUMN request_id INTEGER;
+";
+
+const SCHEMA_V12: &str = "
+-- File changes the assistant proposed and the owner has to approve. Only one set waits at a time.
+CREATE TABLE file_changes (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    changes           TEXT NOT NULL,                    -- JSON, see folders::Change
+    status            TEXT NOT NULL DEFAULT 'pending',  -- pending | done | dropped | superseded
+    created_at        INTEGER NOT NULL,
+    offered_at        INTEGER,
+    offer_message_id  TEXT
+);
 ";
 
 const SCHEMA_V11: &str = "
@@ -371,6 +388,12 @@ impl Db {
         }
         if version < 12 {
             conn.execute_batch(&format!("BEGIN; {SCHEMA_V12} PRAGMA user_version = 12; COMMIT;"))?;
+        }
+        if version < 13 {
+            conn.execute_batch(&format!("BEGIN; {SCHEMA_V13} PRAGMA user_version = 13; COMMIT;"))?;
+        }
+        if version < 14 {
+            conn.execute_batch(&format!("BEGIN; {SCHEMA_V14} PRAGMA user_version = 14; COMMIT;"))?;
         }
         // Only when something changed: writing user_version is a commit that bumps every other
         // connection's `data_version`, which the web UI reads as "the database changed".
@@ -978,8 +1001,8 @@ impl Db {
         };
         self.conn.execute(
             "INSERT INTO jobs (kind, project_id, agent_id, chat_jid, requested_by, notify_jid, question,
-                               parent_id, thread_id, session_id, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'queued', ?11)",
+                               parent_id, thread_id, session_id, status, created_at, request_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'queued', ?11, ?12)",
             params![
                 j.kind,
                 j.project_id,
@@ -991,7 +1014,8 @@ impl Db {
                 j.parent_id,
                 thread,
                 session,
-                now_secs()
+                now_secs(),
+                j.request_id
             ],
         )?;
         let id = self.conn.last_insert_rowid();
@@ -1017,22 +1041,38 @@ impl Db {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Claim the oldest queued job: it becomes `running`. A fix job waits while another fix job
-    /// of the same project runs (one writer per project).
+    /// The newest job on client request `request_id`.
+    pub fn last_request_job(&self, request_id: i64) -> Result<Option<JobRow>> {
+        let sql = format!("SELECT {JOB_COLUMNS} FROM jobs WHERE request_id = ?1 ORDER BY id DESC LIMIT 1");
+        Ok(self.conn.query_row(&sql, params![request_id], job_row).optional()?)
+    }
+
+    /// Claim the oldest queued job: it becomes `running`. A job that writes (`fix`,
+    /// `do`, `run`) waits while another of its kind runs on the same project or folder, and a
+    /// follow-up while another job of its conversation runs: they share the checkout. A follow-up of
+    /// a job that had not finished when it was queued takes over its agent session here.
     pub fn claim_next_job(&mut self) -> Result<Option<JobRow>> {
         let tx = self.conn.transaction()?;
         let id: Option<i64> = tx
             .query_row(
                 "SELECT id FROM jobs q WHERE status = 'queued'
-                   AND NOT (kind = 'fix' AND EXISTS (SELECT 1 FROM jobs r WHERE r.status = 'running'
-                            AND r.kind = 'fix' AND r.project_id = q.project_id))
+                   AND NOT (kind IN ('fix', 'do', 'run') AND EXISTS (SELECT 1 FROM jobs r WHERE r.status = 'running'
+                            AND r.kind = q.kind AND r.project_id = q.project_id))
+                   AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.status = 'running' AND r.thread_id = q.thread_id)
+                   AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.status IN ('queued', 'running') AND r.id = q.parent_id)
                  ORDER BY id LIMIT 1",
                 [],
                 |r| r.get(0),
             )
             .optional()?;
         let Some(id) = id else { return Ok(None) };
-        tx.execute("UPDATE jobs SET status = 'running', started_at = ?2 WHERE id = ?1", params![id, now_secs()])?;
+        // Not from a job that failed: its session may be the problem.
+        tx.execute(
+            "UPDATE jobs SET status = 'running', started_at = ?2, session_id = COALESCE(
+                 (SELECT p.session_id FROM jobs p WHERE p.id = jobs.parent_id AND p.status = 'done'), session_id)
+             WHERE id = ?1",
+            params![id, now_secs()],
+        )?;
         tx.commit()?;
         self.job(id)
     }
@@ -1283,6 +1323,61 @@ impl Db {
     }
 
     // ---- reminders ----------------------------------------------------------------------
+
+    /// Store file changes that wait for the owner's ok. They replace the ones waiting before.
+    pub fn insert_file_changes(&mut self, changes: &str) -> Result<i64> {
+        self.conn.execute("UPDATE file_changes SET status = 'superseded' WHERE status = 'pending'", [])?;
+        self.conn
+            .execute("INSERT INTO file_changes (changes, created_at) VALUES (?1, ?2)", params![changes, now_secs()])?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn mark_file_changes_offered(&mut self, id: i64, message_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE file_changes SET offered_at = ?2, offer_message_id = ?3 WHERE id = ?1",
+            params![id, now_secs(), message_id],
+        )?;
+        Ok(())
+    }
+
+    /// Close waiting changes. `false` when they were already answered.
+    pub fn close_file_changes(&mut self, id: i64, status: &str) -> Result<bool> {
+        let sql = "UPDATE file_changes SET status = ?2 WHERE id = ?1 AND status = 'pending'";
+        Ok(self.conn.execute(sql, params![id, status])? > 0)
+    }
+
+    pub fn file_changes(&self, id: i64) -> Result<Option<FileChangesRow>> {
+        self.file_changes_where("id = ?1", id)
+    }
+
+    pub fn file_changes_by_offer(&self, message_id: &str) -> Result<Option<FileChangesRow>> {
+        self.file_changes_where("offer_message_id = ?1", message_id)
+    }
+
+    /// The changes waiting for an ok, if proposed after `since`.
+    pub fn waiting_file_changes(&self, since: i64) -> Result<Option<FileChangesRow>> {
+        self.file_changes_where("status = 'pending' AND created_at >= ?1", since)
+    }
+
+    fn file_changes_where(&self, filter: &str, value: impl rusqlite::ToSql) -> Result<Option<FileChangesRow>> {
+        let sql = format!(
+            "SELECT id, changes, status, created_at, offered_at, offer_message_id FROM file_changes
+             WHERE {filter} ORDER BY id DESC LIMIT 1"
+        );
+        Ok(self
+            .conn
+            .query_row(&sql, params![value], |r| {
+                Ok(FileChangesRow {
+                    id: r.get(0)?,
+                    changes: r.get(1)?,
+                    status: r.get(2)?,
+                    created_at: r.get(3)?,
+                    offered_at: r.get(4)?,
+                    offer_message_id: r.get(5)?,
+                })
+            })
+            .optional()?)
+    }
 
     pub fn insert_reminder(&mut self, text: &str, at: &str, repeat: Option<&str>) -> Result<i64> {
         self.conn.execute(
@@ -1893,6 +1988,8 @@ pub struct NewJob {
     pub notify_jid: Option<String>,
     pub question: String,
     pub parent_id: Option<i64>,
+    /// The client request the job works on.
+    pub request_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1927,8 +2024,10 @@ pub struct JobRow {
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
     pub branch: Option<String>,
+    /// One per line when the project has several repositories.
     pub pr_url: Option<String>,
     pub test_status: Option<String>,
+    pub request_id: Option<i64>,
 }
 
 /// How a job ended, for [`Db::finish_job`].
@@ -1941,6 +2040,14 @@ pub struct JobOutcome {
     pub pr_url: Option<String>,
     /// passed | failed | none (fix jobs).
     pub test_status: Option<String>,
+    /// Code change a request needs, to be offered as a `/pr`. Not stored here.
+    pub change: Option<String>,
+    /// What an agent would do in the real system, to be offered to the owner. Not stored here.
+    pub plan: Option<String>,
+    /// What the agent needs the owner to decide. Not stored here.
+    pub question: Option<String>,
+    /// For the person who asked, once it is done: becomes a draft. Not stored here.
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1951,9 +2058,20 @@ pub struct JobEvent {
     pub text: String,
 }
 
+/// File changes the owner has to approve.
+#[derive(Debug, Clone)]
+pub struct FileChangesRow {
+    pub id: i64,
+    pub changes: String,
+    pub status: String,
+    pub created_at: i64,
+    pub offered_at: Option<i64>,
+    pub offer_message_id: Option<String>,
+}
+
 const JOB_COLUMNS: &str = "id, kind, project_id, agent_id, chat_jid, requested_by, notify_jid, question, parent_id,
     thread_id, session_id, worktree, status, reply, notes, error, draft_id, created_at, started_at, finished_at,
-    branch, pr_url, test_status";
+    branch, pr_url, test_status, request_id";
 
 fn job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
     Ok(JobRow {
@@ -1980,6 +2098,7 @@ fn job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         branch: r.get(20)?,
         pr_url: r.get(21)?,
         test_status: r.get(22)?,
+        request_id: r.get(23)?,
     })
 }
 

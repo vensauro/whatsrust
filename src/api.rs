@@ -332,6 +332,7 @@ async fn handle_request(bridge: &WhatsAppBridge, req: &HttpRequest, is_loopback:
         // Groups
         ("GET", "/api/groups") => handle_groups(bridge).await,
         ("GET", "/api/group-info") => handle_group_info(bridge, req).await,
+        ("POST", "/api/check-number") => handle_check_number(bridge, &req.body).await,
         ("GET", "/api/history") => handle_history(bridge, req).await,
         ("GET", "/api/search") => handle_search(bridge, req).await,
 
@@ -526,6 +527,26 @@ async fn handle_groups(bridge: &WhatsAppBridge) -> Vec<u8> {
                 .collect();
             json_ok(json!({ "groups": list }))
         }
+        Err(e) => bridge_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct CheckNumberReq {
+    phone: String,
+}
+
+async fn handle_check_number(bridge: &WhatsAppBridge, body: &[u8]) -> Vec<u8> {
+    let req: CheckNumberReq = match parse_body(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let digits: String = req.phone.chars().filter(char::is_ascii_digit).collect();
+    if !(8..=15).contains(&digits.len()) {
+        return json_err(400, "phone must have 8 to 15 digits, with country code");
+    }
+    match bridge.check_number(&digits).await {
+        Ok(jid) => json_ok(json!({ "registered": jid.is_some(), "jid": jid })),
         Err(e) => bridge_err(e),
     }
 }

@@ -298,9 +298,15 @@ pub fn resolve_chat(db: &Db, query: &str) -> Result<ChatMatch> {
     if q.is_empty() {
         return Ok(ChatMatch::None);
     }
-    if q.contains('@') || q.chars().all(|c| c.is_ascii_digit() || c == '+') {
-        let digits = q.trim_start_matches('+');
-        let jid = if q.ends_with("@g.us") { normalize_jid(q) } else { bare_jid(digits) };
+    let phone = q.chars().all(|c| c.is_ascii_digit() || "+-() .".contains(c));
+    if q.contains('@') || phone {
+        // As people write it: +55 77 9935-2853.
+        let digits: String = q.chars().filter(char::is_ascii_digit).collect();
+        let jid = match (q.ends_with("@g.us"), phone) {
+            (true, _) => normalize_jid(q),
+            (_, true) => bare_jid(&digits),
+            _ => bare_jid(q),
+        };
         if let Some(c) = db.chat(&db.canonical(&jid)?)? {
             return Ok(ChatMatch::One(Box::new(c)));
         }
