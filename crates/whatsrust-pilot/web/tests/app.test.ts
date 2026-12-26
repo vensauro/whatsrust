@@ -24,16 +24,20 @@ let store: Message[];
 let pending: ReturnType<typeof draft> | null;
 let posts: { path: string; body: any }[];
 let ai = "cloud";
+let extra: object;
+let failed = 0;
+let settings: object;
 let gate: Record<string, Promise<void>>;
 
 function answer(url: URL): unknown {
   const brief = {
     jid, name: "Ana", is_group: false, last_message_at: 1, intent: null, unread: 0, project_id: null, project_source: null,
-    suggested: null, summary: null, triaged: true, ai_off: false, ai, only_local: false,
+    suggested: null, summary: null, triaged: true, ai_off: false, ai, only_local: false, has_draft: pending !== null, ...extra,
   };
+  const quiet = { ...brief, jid: "quiet@s.whatsapp.net", name: "Quiet", intent: null, unread: 0, has_draft: false };
   switch (url.pathname) {
     case "/api/inbox":
-      return { missed: [], groups: [{ project: null, chats: [brief] }], ai_off: [], failed_sends_24h: 0 };
+      return { missed: [], groups: [{ project: null, chats: [quiet, brief] }], ai_off: [], failed_sends_24h: failed, last_failed_id: 41 };
     case "/api/chat": {
       const before = Number(url.searchParams.get("before") ?? Infinity);
       const limit = Number(url.searchParams.get("limit") ?? 100);
@@ -44,6 +48,12 @@ function answer(url: URL): unknown {
     }
     case "/api/requests": return { requests: [], reminders: [] };
     case "/api/jobs": return { jobs: [], projects: [] };
+    case "/api/digest": return { needs: 0, chats: [] };
+    case "/api/settings": return settings;
+    case "/api/draft/generate": pending = draft(9, "fresh AI text"); return { ok: true };
+    case "/api/draft/discard": pending = null; return { ok: true };
+    case "/api/draft/restore": pending = draft(7, "AI text"); return { ok: true };
+    case "/api/chat/done": return { ok: true, was: "needs_reply", draft: false };
     default: return { ok: true };
   }
 }
@@ -53,6 +63,8 @@ beforeEach(() => {
   store = range(1, 300);
   pending = null;
   ai = "cloud";
+  extra = {};
+  failed = 0;
   posts = [];
   gate = {};
   vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
@@ -138,6 +150,7 @@ test("a draft that arrives while typing is not approved by accident", async () =
 test("a private chat goes to the cloud AI only after a confirmation", async () => {
   ai = "local";
   await openChat();
+  await fireEvent.click(screen.getByRole("button", { name: "More for this chat" }));
   const select = screen.getByRole<HTMLSelectElement>("combobox", { name: "Which AI reads this chat" });
   expect(select.value).toBe("local");
   await fireEvent.change(select, { target: { value: "cloud" } });
@@ -179,4 +192,89 @@ test("shared styles do not depend on the color scheme", () => {
     end++;
   } while (depth && end < css.length);
   expect(css.slice(end)).toContain(".btn.primary");
+});
+
+test("text replaced by a new draft can be brought back", async () => {
+  await openChat();
+  await fireEvent.input(box(), { target: { value: "my text" } });
+  await fireEvent.click(screen.getByText("Help me answer"));
+  await waitFor(() => expect(box().value).toBe("fresh AI text"));
+  await fireEvent.click(screen.getByText("Undo"));
+  await settle();
+  expect(box().value).toBe("my text");
+  // It is not the new draft, so sending it must not approve that one.
+  await screen.findByText(/There is a new AI draft/);
+});
+
+test("a discarded draft comes back with the edits", async () => {
+  pending = draft(7, "AI text");
+  await openChat();
+  await fireEvent.input(box(), { target: { value: "AI text, edited" } });
+  await fireEvent.click(screen.getByText("Discard"));
+  await waitFor(() => expect(box().value).toBe(""));
+  await fireEvent.click(screen.getByText("Undo"));
+  await screen.findByText("Approve & Send");
+  expect(box().value).toBe("AI text, edited");
+  expect(posts.map((p) => p.path)).toEqual(["/api/draft/discard", "/api/draft/restore"]);
+});
+
+test("Ctrl+Enter still asks before sending", async () => {
+  await openChat();
+  await fireEvent.input(box(), { target: { value: "my text" } });
+  await fireEvent.keyDown(box(), { key: "Enter", ctrlKey: true });
+  await screen.findByRole("dialog");
+  expect(posts).toEqual([]);
+});
+
+test("a chat marked as done can be undone", async () => {
+  extra = { intent: "needs_reply" };
+  await openChat();
+  await fireEvent.click(screen.getByText("✓ Done"));
+  await fireEvent.click(await screen.findByText("Undo"));
+  await waitFor(() =>
+    expect(posts.map((p) => p.body)).toEqual([{ jid, draft_id: null }, { jid, draft_id: null, undo: "needs_reply" }]),
+  );
+});
+
+test("the list starts with what needs the owner, and a search looks everywhere", async () => {
+  extra = { unread: 2 };
+  go("#/");
+  render(App);
+  await screen.findByText("Needs you (1)");
+  expect(screen.queryByText("Quiet")).toBeNull();
+  await fireEvent.input(screen.getByRole("searchbox"), { target: { value: "qui" } });
+  await screen.findByText("Quiet");
+  await fireEvent.input(screen.getByRole("searchbox"), { target: { value: "" } });
+  await fireEvent.click(screen.getByRole("button", { name: "All" }));
+  await screen.findByText("Quiet");
+  expect(document.title).toBe("(1) Inbox · whatsrust pilot");
+  await fireEvent.click(screen.getByRole("button", { name: "Needs you (1)" }));
+});
+
+test("failed sends are dismissed up to the newest one shown", async () => {
+  failed = 2;
+  go("#/today");
+  render(App);
+  await fireEvent.click(await screen.findByText("Dismiss"));
+  await waitFor(() => expect(posts).toEqual([{ path: "/api/failed/dismiss", body: { id: 41 } }]));
+});
+
+test("leaving Settings with unsaved changes asks first", async () => {
+  settings = {
+    config_path: "pilot.toml", config_error: null, editable: true, commands: ["ask", "digest"], agent_kinds: ["claude"],
+    pilot: { owner_jids: [] }, ingest: {}, triage: {}, llm: {}, local: {}, assistant: {}, morning: { time: "08:00" }, requests: {}, jobs: {},
+    projects: [], folders: [], agents: [], senders: [{ jid: "1", name: "Ana", allow: ["ask"] }],
+  };
+  history.replaceState(null, "", "#/settings");
+  go("#/settings");
+  render(App);
+  const time = await screen.findByDisplayValue("08:00");
+  await fireEvent.input(time, { target: { value: "09:00" } });
+  location.hash = "#/jobs";
+  await fireEvent.click(within(await screen.findByRole("dialog")).getByText("Cancel"));
+  await settle();
+  expect([location.hash, router.route.view]).toEqual(["#/settings", "settings"]);
+  location.hash = "#/jobs";
+  await fireEvent.click(within(await screen.findByRole("dialog")).getByText("Leave"));
+  await waitFor(() => expect([location.hash, router.route.view]).toEqual(["#/jobs", "jobs"]));
 });

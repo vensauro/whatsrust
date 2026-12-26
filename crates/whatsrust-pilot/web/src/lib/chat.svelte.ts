@@ -88,6 +88,9 @@ export class ChatStore {
   }
 }
 
+/** What the reply box had before it was replaced; `restore`: the draft that was discarded. */
+export interface Replaced { label: string; text: string; dirty: boolean; draftId: number | null; restore?: number }
+
 /** What is being written to one chat. It survives refreshes and visits to other pages. */
 export class Compose {
   text = $state("");
@@ -96,6 +99,8 @@ export class Compose {
   /** The draft the typed text started from. */
   draftId = $state<number | null>(null);
   instruction = $state("");
+  /** To bring back what an action took away. Kept until used or until something is sent. */
+  undo = $state.raw<Replaced | null>(null);
   busy = $state<"" | "Sending…" | "Drafting…">("");
 
   type(text: string, draftId: number | null) {

@@ -17,10 +17,45 @@
   const diverged = $derived(c.dirty && c.draftId !== (draft?.id ?? null));
   const approving = $derived(diverged ? null : draft);
 
+  // Nothing the owner wrote, or was reading, goes away for good.
+  const before = (label: string) => ({ label, text, dirty: true, draftId: c.dirty ? c.draftId : (draft?.id ?? null) });
+
+  async function undo() {
+    const u = c.undo;
+    if (!u) return;
+    c.undo = null;
+    let { text: old, dirty, draftId } = u;
+    if (u.restore !== undefined) {
+      let back = false;
+      const id = u.restore;
+      const asked = await attempt(async () => (back = (await api<{ ok: boolean }>("/api/draft/restore", { jid: chat.jid, id })).ok));
+      if (!asked) return void (c.undo = u);
+      // The chat has another draft by now: bring back only the words.
+      if (!back) [dirty, draftId] = [old !== "", null];
+    } else if (c.dirty) {
+      c.undo = before("Your text was replaced.");
+    }
+    c.text = dirty ? old : "";
+    c.dirty = dirty;
+    c.draftId = dirty ? draftId : null;
+    changed();
+  }
+
+  function useNewDraft() {
+    c.undo = before("Your text was replaced.");
+    c.reset();
+  }
+
+  function onkeydown(e: KeyboardEvent) {
+    if (e.key !== "Enter" || !(e.ctrlKey || e.metaKey)) return;
+    e.preventDefault();
+    void send();
+  }
+
   async function send() {
     const body = text.trim();
     const d = approving;
-    if (!body && !d?.file) return;
+    if (c.busy || (!body && !d?.file)) return;
     // The click is the approval; the dialog guards against a stray click.
     const ok = await confirmed({
       title: `Send to ${chatName(chat)}?`,
@@ -36,6 +71,7 @@
     );
     if (sent) {
       c.reset();
+      c.undo = null;
       toast("Sent");
     }
     c.busy = "";
@@ -43,18 +79,29 @@
   }
 
   async function generate() {
+    const old = text.trim() ? before("Your previous text was replaced.") : null;
     c.busy = "Drafting…";
     const ok = await attempt(
       () => api("/api/draft/generate", { jid: chat.jid, instruction: c.instruction || null }),
       "Draft failed: ",
     );
-    if (ok) c.reset();
+    if (ok) {
+      c.reset();
+      c.undo = old;
+    }
     c.busy = "";
     changed();
   }
 
   async function discard(id: number) {
-    if (await attempt(() => api("/api/draft/discard", { id }))) c.reset();
+    const old = { label: "Draft discarded.", text, dirty: c.dirty, draftId: c.draftId, restore: id };
+    // Text written apart from this draft stays.
+    const own = diverged;
+    if (await attempt(() => api("/api/draft/discard", { id }))) {
+      if (own) c.draftId = null;
+      else c.reset();
+      c.undo = own ? { ...old, draftId: null } : old;
+    }
     changed();
   }
 </script>
@@ -74,11 +121,14 @@
     <div class="warn-box small">
       {#if draft}
         There is a new AI draft. What you typed is sent as a separate message.
-        <button class="link" onclick={() => c.reset()}>Use the new draft</button>
+        <button class="link" onclick={useNewDraft}>Use the new draft</button>
       {:else}
         The draft you were editing is no longer waiting: it may have been sent. Check the conversation before sending this.
       {/if}
     </div>
+  {/if}
+  {#if c.undo}
+    <div class="muted small" role="status">{c.undo.label} <button class="link" onclick={undo}>Undo</button></div>
   {/if}
   <textarea
     rows="3"
@@ -86,6 +136,7 @@
     placeholder={chat.ai_off ? "Write a reply" : "Write a reply, or let the AI draft one"}
     disabled={c.busy !== ""}
     value={text}
+    {onkeydown}
     oninput={(e) => c.type(e.currentTarget.value, draft?.id ?? null)}
   ></textarea>
   <div class="actions">
@@ -101,7 +152,7 @@
       </button>
     {/if}
     {#if draft}<button class="btn" disabled={c.busy !== ""} onclick={() => discard(draft.id)}>Discard</button>{/if}
-    <button class="btn primary" disabled={c.busy !== "" || (!text.trim() && !approving?.file)} onclick={send}>
+    <button class="btn primary" title="Ctrl+Enter" disabled={c.busy !== "" || (!text.trim() && !approving?.file)} onclick={send}>
       {c.busy === "Sending…" ? c.busy : approving ? "Approve & Send" : "Send"}
     </button>
   </div>

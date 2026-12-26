@@ -16,6 +16,8 @@ export interface Chat {
   suggested: { id: string; confidence: number | null } | null;
   summary: string | null;
   triaged: boolean;
+  /** A reply draft waits for the owner. */
+  has_draft: boolean;
   ai_off: boolean;
   /** Which AI may read it; `only_local`: no chat may use the cloud one. */
   ai: AiMode;
@@ -26,7 +28,9 @@ export interface Inbox {
   missed: Chat[];
   groups: { project: Project | null; chats: Chat[] }[];
   ai_off: Chat[];
+  /** Not dismissed yet; `last_failed_id` is the newest one. */
   failed_sends_24h: number;
+  last_failed_id: number;
 }
 
 export interface Message {

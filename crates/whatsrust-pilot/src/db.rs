@@ -842,6 +842,12 @@ impl Db {
         Ok(())
     }
 
+    /// What the owner has to do in a chat, set by hand. The next triage decides again.
+    pub fn set_intent(&mut self, chat_jid: &str, intent: &str) -> Result<()> {
+        self.conn.execute("UPDATE chats SET intent = ?2 WHERE chat_jid = ?1", params![chat_jid, intent])?;
+        Ok(())
+    }
+
     /// Messages of a chat newer than `after_ts`: the newest `limit` (oldest first) and the
     /// total count.
     pub fn messages_after(&self, chat_jid: &str, after_ts: i64, limit: usize) -> Result<(Vec<Message>, i64)> {
@@ -1250,6 +1256,16 @@ impl Db {
         Ok(self.conn.execute(
             "UPDATE drafts SET status = 'discarded', updated_at = ?2 WHERE id = ?1 AND status = 'pending'",
             params![id, now_secs()],
+        )? > 0)
+    }
+
+    /// Take back [`Self::discard_draft`]. `false` when the chat got another draft since.
+    pub fn restore_draft(&mut self, chat_jid: &str, id: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE drafts SET status = 'pending', updated_at = ?3
+             WHERE id = ?1 AND chat_jid = ?2 AND status = 'discarded'
+               AND NOT EXISTS (SELECT 1 FROM drafts n WHERE n.chat_jid = ?2 AND n.id > ?1)",
+            params![id, chat_jid, now_secs()],
         )? > 0)
     }
 
@@ -1667,6 +1683,21 @@ impl Db {
             params![kind, since],
             |r| r.get(0),
         )?)
+    }
+
+    /// Failed sends since `since` that the owner did not dismiss yet: how many, and the newest one's id.
+    pub fn new_failed_sends(&self, since: i64) -> Result<(i64, i64)> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM audit WHERE kind = 'send_failed' AND ts >= ?1
+               AND id > COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'failed_sends_seen'), 0)",
+            params![since],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    /// Dismiss the failed sends up to audit entry `id`.
+    pub fn dismiss_failed_sends(&mut self, id: i64) -> Result<()> {
+        self.set_meta("failed_sends_seen", &id.to_string())
     }
 
     /// Chats whose name contains `query` (case-insensitive) or whose JID contains it,

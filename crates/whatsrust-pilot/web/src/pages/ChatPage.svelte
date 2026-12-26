@@ -1,10 +1,11 @@
 <script lang="ts">
   import ChatPanel from "../components/ChatPanel.svelte";
   import Composer from "../components/Composer.svelte";
+  import Menu from "../components/Menu.svelte";
   import Messages from "../components/Messages.svelte";
   import { api } from "../lib/api";
-  import { ChatStore } from "../lib/chat.svelte";
-  import { chatName } from "../lib/format";
+  import { ChatStore, composeFor } from "../lib/chat.svelte";
+  import { asksSomething, chatName } from "../lib/format";
   import { changed, onLive } from "../lib/live.svelte";
   import type { AiMode, Chat } from "../lib/types";
   import { attempt, confirmed, toast } from "../lib/ui.svelte";
@@ -16,12 +17,35 @@
   const store = new ChatStore(jid);
   onLive(() => store.refresh());
 
+  const SOURCES: Record<string, string> = {
+    manual: "Chosen by you", config: "Set in Settings", label: "From the WhatsApp label", ai: "Chosen by the AI",
+  };
+  const percent = (n: number | null | undefined) => (n == null ? "" : ` (${Math.round(n * 100)}% sure)`);
+
   let triaging = $state(false);
   // Narrow screens show either the conversation or the details.
   let details = $state(false);
 
   async function setProject(project: string) {
     await attempt(() => api("/api/chat/project", { jid, project: project || null }));
+    changed();
+  }
+
+  /** Nothing left to do here. Only the draft on screen is discarded: a newer one was not seen. */
+  async function done(draft: number | null) {
+    const c = composeFor(jid);
+    const { dirty, draftId } = c;
+    let r = { was: "none", draft: false };
+    if (!(await attempt(async () => (r = await api("/api/chat/done", { jid, draft_id: draft }))))) return;
+    if (r.draft && dirty) c.draftId = null; // what was typed stays, as a message of its own
+    toast(r.draft ? "Marked as done, draft discarded" : "Marked as done", "info", {
+      label: "Undo",
+      run: async () => {
+        await attempt(() => api("/api/chat/done", { jid, draft_id: r.draft ? draft : null, undo: r.was }));
+        if (r.draft && c.dirty && c.draftId === null) c.draftId = draftId;
+        changed();
+      },
+    });
     changed();
   }
 
@@ -40,11 +64,12 @@
   }
 
   async function retriage() {
+    if (triaging) return;
     triaging = true;
     await attempt(async () => {
       const r = await api<{ skipped?: string }>("/api/chat/triage", { jid });
-      if (r.skipped) toast("Skipped: " + r.skipped);
-    }, "Triage failed: ");
+      if (r.skipped) toast("Summary not updated: " + r.skipped);
+    }, "Could not update the summary: ");
     triaging = false;
     changed();
   }
@@ -62,34 +87,49 @@
       </div>
       <button class="btn toggle" onclick={() => (details = !details)}>{details ? "Messages" : "Details"}</button>
       <div class="actions">
-        {#if c.project_id}
-          <span class="muted small">{c.project_source || "?"}{data.project_confidence != null ? ` · ${data.project_confidence.toFixed(2)}` : ""}</span>
-        {:else if c.suggested}
+        {#if triaging}<span class="muted small" role="status">Updating summary…</span>{/if}
+        {#if c.ai_off}
+          <span class="badge">AI off</span>
+        {:else if c.ai === "local"}
+          <span class="badge" title="Nothing of this chat goes to a cloud model">🔒 this computer only</span>
+        {/if}
+        {#if !c.project_id && c.suggested}
           {const s = $derived(c.suggested)}
-          <button class="link small" title="Accept the AI suggestion" onclick={() => setProject(s.id)}>
-            suggested: {s.id} ({(s.confidence ?? 0).toFixed(2)}) — accept
+          <button class="link small" title="The AI suggests this project{percent(s.confidence)}" onclick={() => setProject(s.id)}>
+            Move to {data.projects.find((p) => p.id === s.id)?.name ?? s.id}?
           </button>
         {/if}
-        <select aria-label="Project" value={c.project_id ?? ""} onchange={(e) => setProject(e.currentTarget.value)}>
+        <select
+          aria-label="Project"
+          title={c.project_id ? (SOURCES[c.project_source ?? ""] ?? "Project") + percent(data.project_confidence) : "No project yet"}
+          value={c.project_id ?? ""}
+          onchange={(e) => setProject(e.currentTarget.value)}
+        >
           <option value="">Unassigned</option>
           {#each data.projects as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
           {#if c.project_id && !data.projects.some((p) => p.id === c.project_id)}
             <option value={c.project_id}>{c.project_id} (not in config)</option>
           {/if}
         </select>
-        {#if !c.ai_off}
-          <button class="btn" disabled={triaging} onclick={retriage}>{triaging ? "Triaging…" : "Re-triage"}</button>
+        {#if asksSomething(c) || data.draft}
+          {const draft = $derived(data.draft?.id ?? null)}
+          <button class="btn" title="Nothing left to do here, until something new comes in" onclick={() => done(draft)}>✓ Done</button>
         {/if}
-        <select
-          aria-label="Which AI reads this chat"
-          title="Cloud: the usual model and agents. This computer only: nothing of this chat goes to a cloud model. Off: no AI at all."
-          value={c.ai}
-          onchange={(e) => setAi(c, e.currentTarget)}
-        >
-          {#if !c.only_local}<option value="cloud">AI: cloud</option>{/if}
-          <option value="local">AI: this computer only</option>
-          <option value="off">AI: off</option>
-        </select>
+        <Menu label="More for this chat">
+          {#snippet children(close)}
+            {#if !c.ai_off}
+              <button class="item" disabled={triaging} onclick={() => { close(); void retriage(); }}>Update summary</button>
+            {/if}
+            <label class="field">
+              <span class="field-label">Which AI reads this chat</span>
+              <select value={c.ai} onchange={(e) => setAi(c, e.currentTarget)}>
+                {#if !c.only_local}<option value="cloud">Cloud: the usual model and agents</option>{/if}
+                <option value="local">This computer only: nothing goes to the cloud</option>
+                <option value="off">Off: no AI at all</option>
+              </select>
+            </label>
+          {/snippet}
+        </Menu>
       </div>
     </header>
     {#if store.error}<div class="error-box">Could not refresh: {store.error}</div>{/if}
@@ -98,7 +138,7 @@
         <Messages {store} />
         <Composer chat={c} draft={data.draft} />
       </div>
-      <aside><ChatPanel {store} {data} /></aside>
+      <aside><ChatPanel {store} {data} {triaging} update={retriage} /></aside>
     </div>
   </div>
 {:else if store.error}

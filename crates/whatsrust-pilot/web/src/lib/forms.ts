@@ -13,9 +13,11 @@ export interface FormField {
   min?: number;
   max?: number;
   step?: string;
+  /** Rarely changed: shown under "Advanced". */
+  advanced?: boolean;
 }
 
-type Extra = Partial<Pick<FormField, "hint" | "placeholder" | "min" | "max" | "step">>;
+type Extra = Partial<Pick<FormField, "hint" | "placeholder" | "min" | "max" | "step" | "advanced">>;
 
 export const text = (name: string, label: string, value: string | null | undefined, extra: Extra = {}): FormField => ({
   type: "text", name, label, value: value ?? "", ...extra,
@@ -25,11 +27,11 @@ export const list = (name: string, label: string, value: string[] | undefined, e
 export const number = (name: string, label: string, value: number, extra: Extra = {}): FormField => ({
   type: "number", name, label, value, ...extra,
 });
-export const checkbox = (name: string, label: string, value: boolean | undefined): FormField => ({
-  type: "checkbox", name, label, value: !!value,
+export const checkbox = (name: string, label: string, value: boolean | undefined, extra: Extra = {}): FormField => ({
+  type: "checkbox", name, label, value: !!value, ...extra,
 });
-export const select = (name: string, label: string, options: [string, string][], value: string): FormField => ({
-  type: "select", name, label, options, value,
+export const select = (name: string, label: string, options: [string, string][], value: string, extra: Extra = {}): FormField => ({
+  type: "select", name, label, options, value, ...extra,
 });
 export const checks = (name: string, label: string, options: [string, string][], value: string[]): FormField => ({
   type: "checks", name, label, options, value: [...value],

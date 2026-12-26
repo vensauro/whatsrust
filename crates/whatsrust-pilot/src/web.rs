@@ -275,6 +275,16 @@ impl Web {
                     Err(e) => Response::error(502, format!("{e:#}")),
                 }
             }
+            ("POST", "/api/chat/done") => {
+                let body = json_body(req)?;
+                let mut db = self.db(&cfg)?;
+                let jid = chat_param(&db, body.get("jid").and_then(Value::as_str))?;
+                let draft = body.get("draft_id").and_then(Value::as_i64);
+                match chat_done(&mut db, &jid, draft, body.get("undo").and_then(Value::as_str))? {
+                    Some(v) => Response::ok(v),
+                    None => Response::error(404, format!("unknown chat {jid}")),
+                }
+            }
             ("POST", "/api/chat/recap") => {
                 let body = json_body(req)?;
                 let db = self.db(&cfg)?;
@@ -466,6 +476,18 @@ impl Web {
                 let ok = self.db(&cfg)?.discard_draft(id)?;
                 Response::ok(json!({ "ok": ok }))
             }
+            ("POST", "/api/draft/restore") => {
+                let body = json_body(req)?;
+                let mut db = self.db(&cfg)?;
+                let jid = chat_param(&db, body.get("jid").and_then(Value::as_str))?;
+                let id = body.get("id").and_then(Value::as_i64).context("missing draft id")?;
+                Response::ok(json!({ "ok": db.restore_draft(&jid, id)? }))
+            }
+            ("POST", "/api/failed/dismiss") => {
+                let id = json_body(req)?.get("id").and_then(Value::as_i64).context("missing entry id")?;
+                self.db(&cfg)?.dismiss_failed_sends(id)?;
+                Response::ok(json!({ "ok": true }))
+            }
             ("POST", "/api/draft/send") => {
                 let body = json_body(req)?;
                 let mut db = self.db(&cfg)?;
@@ -574,6 +596,7 @@ fn chat_brief(db: &Db, cfg: &Config, c: &ChatRow, s: Option<&SummaryRow>) -> Res
         "suggested": c.suggested_project_id.as_ref().map(|id| json!({ "id": id, "confidence": c.suggested_confidence })),
         "summary": s.map(|s| s.text.clone()),
         "triaged": c.last_triaged_at.is_some(),
+        "has_draft": db.pending_draft(&c.chat_jid)?.is_some(),
         "ai_off": c.ai_off,
         "ai": match c.ai_mode() {
             AiMode::Cloud if cfg.local.only => "local",
@@ -613,8 +636,34 @@ pub fn inbox_json(db: &Db, cfg: &Config, days: u32) -> Result<Value> {
         out.push(json!({ "project": project_json(cfg, &id), "chats": chats }));
     }
     out.push(json!({ "project": null, "chats": groups.remove(&None).unwrap_or_default() }));
-    let failed_sends = db.count_audit_since("send_failed", now_secs() - 86_400)?;
-    Ok(json!({ "days": days, "missed": missed, "groups": out, "ai_off": off, "failed_sends_24h": failed_sends }))
+    let (failed, last_failed) = db.new_failed_sends(now_secs() - 86_400)?;
+    Ok(json!({
+        "days": days,
+        "missed": missed,
+        "groups": out,
+        "ai_off": off,
+        "failed_sends_24h": failed,
+        "last_failed_id": last_failed,
+    }))
+}
+
+/// The owner is done with a chat: nothing is asked of them until the next triage, and the draft
+/// they saw is discarded. `undo` is the intent to put back, together with that draft.
+fn chat_done(db: &mut Db, jid: &str, draft: Option<i64>, undo: Option<&str>) -> Result<Option<Value>> {
+    let Some(c) = db.chat(jid)? else {
+        return Ok(None);
+    };
+    let intent = undo.unwrap_or("none");
+    if !crate::triage::INTENTS.contains(&intent) {
+        bail!("unknown intent {intent:?}");
+    }
+    let changed = match draft {
+        Some(id) if undo.is_some() => db.restore_draft(jid, id)?,
+        Some(id) if db.pending_draft(jid)?.is_some_and(|d| d.id == id) => db.discard_draft(id)?,
+        _ => false,
+    };
+    db.set_intent(jid, intent)?;
+    Ok(Some(json!({ "ok": true, "was": c.intent.as_deref().unwrap_or("none"), "draft": changed })))
 }
 
 /// Audit log entries, newest first, with chat names resolved.
@@ -1234,5 +1283,60 @@ workdir = "."
         let inbox = inbox_json(&db, &cfg, 7).unwrap();
         assert_eq!(inbox["groups"][0]["chats"], json!([]));
         assert_eq!(inbox["ai_off"][0]["jid"], "1@s.whatsapp.net");
+    }
+
+    #[test]
+    fn done_clears_what_the_chat_asks_and_can_be_undone() {
+        let cfg = Config::parse(CFG).unwrap();
+        let mut db = Db::open_in_memory().unwrap();
+        let jid = "1@s.whatsapp.net";
+        db.insert_message(
+            &Message {
+                message_id: "A".into(),
+                chat_jid: jid.into(),
+                sender_jid: jid.into(),
+                sender_name: None,
+                from_me: false,
+                kind: "text".into(),
+                text: Some("oi".into()),
+                media_path: None,
+                transcript: None,
+                timestamp: now_secs(),
+            },
+            Source::Live,
+        )
+        .unwrap();
+        db.set_intent(jid, "needs_reply").unwrap();
+        let draft = db.insert_draft(jid, None, "hello", "llm", None).unwrap();
+        let brief = |db: &Db| inbox_json(db, &cfg, 7).unwrap()["groups"][1]["chats"][0].clone();
+        assert_eq!((&brief(&db)["intent"], &brief(&db)["has_draft"]), (&json!("needs_reply"), &json!(true)));
+
+        let r = chat_done(&mut db, jid, Some(draft), None).unwrap().unwrap();
+        assert_eq!(r, json!({ "ok": true, "was": "needs_reply", "draft": true }));
+        assert_eq!((&brief(&db)["intent"], &brief(&db)["has_draft"]), (&json!("none"), &json!(false)));
+
+        chat_done(&mut db, jid, Some(draft), Some("needs_reply")).unwrap().unwrap();
+        assert_eq!((&brief(&db)["intent"], &brief(&db)["has_draft"]), (&json!("needs_reply"), &json!(true)));
+        assert!(chat_done(&mut db, jid, None, Some("bogus")).is_err());
+
+        // A draft the owner did not see stays, and an old one never comes back over it.
+        db.discard_draft(draft).unwrap();
+        db.insert_draft(jid, None, "newer", "llm", None).unwrap();
+        assert!(!db.restore_draft(jid, draft).unwrap());
+        chat_done(&mut db, jid, Some(draft), None).unwrap();
+        assert_eq!(db.pending_draft(jid).unwrap().unwrap().text, "newer");
+    }
+
+    #[test]
+    fn dismissed_failed_sends_are_not_counted_again() {
+        let cfg = Config::parse(CFG).unwrap();
+        let mut db = Db::open_in_memory().unwrap();
+        db.audit("send_failed", None, &json!({})).unwrap();
+        let inbox = inbox_json(&db, &cfg, 7).unwrap();
+        assert_eq!(inbox["failed_sends_24h"], 1);
+        db.dismiss_failed_sends(inbox["last_failed_id"].as_i64().unwrap()).unwrap();
+        assert_eq!(inbox_json(&db, &cfg, 7).unwrap()["failed_sends_24h"], 0);
+        db.audit("send_failed", None, &json!({})).unwrap();
+        assert_eq!(inbox_json(&db, &cfg, 7).unwrap()["failed_sends_24h"], 1);
     }
 }

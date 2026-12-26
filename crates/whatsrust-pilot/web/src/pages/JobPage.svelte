@@ -11,10 +11,10 @@
   import Badge from "../components/Badge.svelte";
   import KeyValues from "../components/KeyValues.svelte";
   import { api } from "../lib/api";
-  import { chatHref, duration, fmtTime, prUrls, stuck } from "../lib/format";
+  import { chatHref, duration, jobKind, fmtTime, prUrls, stuck } from "../lib/format";
   import { changed, live, onLive } from "../lib/live.svelte";
   import { Resource } from "../lib/resource.svelte";
-  import { attempt } from "../lib/ui.svelte";
+  import { attempt, confirmed } from "../lib/ui.svelte";
   import type { Job, JobEvent } from "../lib/types";
 
   // App.svelte recreates this page for each job.
@@ -26,6 +26,14 @@
   let busy = $state(false);
 
   async function cancel() {
+    const ok = await confirmed({
+      title: `Cancel job #${id}?`,
+      message: "The agent stops where it is. What it did in a folder or a real system stays done.",
+      ok: "Cancel job",
+      cancel: "Keep it",
+      danger: true,
+    });
+    if (!ok) return;
     busy = true;
     await attempt(() => api("/api/job/cancel", { id }));
     busy = false;
@@ -52,7 +60,7 @@
     {const work = $derived(fix || run || j.kind === "do")}
     {const active = $derived(j.status === "queued" || j.status === "running")}
     <div class="controls">
-      <h2>Job #{j.id} · /{j.command}</h2>
+      <h2 title="/{j.command}">Job #{j.id} · {jobKind(j.command)}</h2>
       <Badge job={j.status} />
       {#if active}<button class="btn" disabled={busy} onclick={cancel}>Cancel</button>{/if}
       <!-- A /run may be half done: the agent has to look first, so it is asked again in the chat. -->
@@ -62,7 +70,7 @@
     </div>
     {#if stuck(j, live.now)}
       <div class="warn-box">
-        Queued for more than 10 minutes. Another job is probably running (one /pr per project, one /do per folder); see the Jobs page.
+        Queued for more than 10 minutes. Another job is probably running (one code change per project, one job per folder); see the Jobs page.
       </div>
     {/if}
     <KeyValues

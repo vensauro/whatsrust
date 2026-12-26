@@ -17,12 +17,15 @@ export interface DialogOptions {
   quote?: string;
   fields?: DialogField[];
   ok: string;
+  /** The other button, when "Cancel" would be unclear. */
+  cancel?: string;
   danger?: boolean;
 }
 
 export type DialogValues = Record<string, string>;
 export interface OpenDialog extends DialogOptions { resolve: (values: DialogValues | null) => void }
-export interface Toast { id: number; kind: "error" | "info"; text: string }
+export interface ToastAction { label: string; run: () => unknown }
+export interface Toast { id: number; kind: "error" | "info"; text: string; action?: ToastAction }
 
 export const ui = $state<{ dialog: OpenDialog | null; toasts: Toast[] }>({ dialog: null, toasts: [] });
 
@@ -51,10 +54,10 @@ export function dismiss(id: number) {
 }
 
 /** Errors stay until dismissed; other notices go away by themselves. */
-export function toast(text: string, kind: Toast["kind"] = "info") {
+export function toast(text: string, kind: Toast["kind"] = "info", action?: ToastAction) {
   const id = nextId++;
-  ui.toasts.push({ id, kind, text });
-  if (kind === "info") setTimeout(() => dismiss(id), 4000);
+  ui.toasts.push({ id, kind, text, action });
+  if (kind === "info") setTimeout(() => dismiss(id), action ? 10_000 : 4000);
 }
 
 /** Run an action; a failure is shown as a notice. Returns whether it worked. */
