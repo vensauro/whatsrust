@@ -48,7 +48,7 @@ only over HTTP and never links the bridge or wa-rs.
    `backfill_days` it reads history back to the last message it had, as far as the daemon has it;
    chats idle for more than `triage.max_age_hours` are stored but not triaged by themselves. Those
    still waiting for an answer are listed first in the inbox, under "Waiting, not summarized", and at
-   the end of `/digest`; "Re-triage" in the chat summarizes one.
+   the end of `/digest`; "Update summary" in the chat's ⋯ menu summarizes one.
 
 `pilot.toml` is reloaded when it changes; no restart needed. A config with errors is
 ignored (the previous one stays in use) and the error shows in the UI.
@@ -85,7 +85,7 @@ you receive. Any OpenAI-compatible server on this computer works; with LM Studio
    ```
 
 2. In Settings, "AI on this computer", turn it on (or set `enabled = true` in `[local]`).
-3. In the chat's page choose "AI: this computer only", or send `/ai local <chat>`.
+3. In the chat's ⋯ menu choose "This computer only", or send `/ai local <chat>`.
 
 For a local-only chat:
 
@@ -405,6 +405,11 @@ npm test
 npm run build    # updates dist/, commit it with the sources
 ```
 
+**Inbox** opens on *Today* (drafts to approve, due requests, failed sends, agent jobs and the digest)
+next to the chats that need you; *All* lists every chat by project. *Done* in a chat clears what it
+asks of you, and discards its draft, until the next summary; it can be undone. Keys: `/` searches,
+`J` and `K` go to the next and previous chat, `Ctrl+Enter` sends a reply (it still asks first).
+
 `pilot.bind` defaults to `127.0.0.1:7280`. Without `pilot.ui_token_env` there is no login,
 so the UI must stay on loopback. To listen on another address, set `pilot.ui_token_env` to
 a variable holding a token and open the UI once with `/?token=<token>`; it then sets a
@@ -416,8 +421,8 @@ sections, saving to `pilot.toml` with comments kept. A change is validated befor
 written. `[pilot]` and agent `command` lines can only be changed in the file.
 
 **Audit** lists what the pilot did on your behalf: commands it ran, agent jobs, messages
-it sent, and sends that failed. A red count on the *Audit* tab means WhatsApp messages
-failed to send in the last 24 hours.
+it sent, and sends that failed. A red count on *More* means WhatsApp messages
+failed to send in the last 24 hours; *Dismiss* clears it.
 
 ## Security notes
 

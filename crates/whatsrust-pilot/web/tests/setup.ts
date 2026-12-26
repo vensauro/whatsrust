@@ -5,6 +5,9 @@ import { afterEach, vi } from "vitest";
 HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
   this.setAttribute("open", "");
 };
+HTMLElement.prototype.showPopover ??= function (this: HTMLElement) {
+  this.style.display = "flex"; // jsdom hides popovers
+};
 globalThis.ResizeObserver ??= class {
   observe() {}
   unobserve() {}

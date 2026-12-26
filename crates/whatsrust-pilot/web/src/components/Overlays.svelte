@@ -31,7 +31,7 @@
           </label>
         {/each}
         <div class="controls end">
-          <button type="button" class="btn" onclick={() => d.resolve(null)}>Cancel</button>
+          <button type="button" class="btn" onclick={() => d.resolve(null)}>{d.cancel ?? "Cancel"}</button>
           <button type="submit" class="btn {d.danger ? 'danger' : 'primary'}">{d.ok}</button>
         </div>
       </form>
@@ -43,6 +43,10 @@
   {#each ui.toasts as t (t.id)}
     <div class="toast {t.kind}" role={t.kind === "error" ? "alert" : "status"}>
       <span>{t.text}</span>
+      {#if t.action}
+        {const action = $derived(t.action)}
+        <button class="link act" onclick={() => { dismiss(t.id); action.run(); }}>{action.label}</button>
+      {/if}
       <button class="link" aria-label="Dismiss" onclick={() => dismiss(t.id)}>✕</button>
     </div>
   {/each}
@@ -70,6 +74,7 @@
   .toast.error { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
   .toast span { flex: 1; }
   .toast button { color: inherit; }
+  .toast .act { font-weight: 600; text-decoration: underline; }
   /* At the top on narrow screens, where the bottom has the send button. */
   @media (max-width: 900px) { .toasts { bottom: auto; top: 56px; } }
 </style>

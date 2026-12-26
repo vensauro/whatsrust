@@ -8,14 +8,14 @@
 </script>
 
 <div class="page">
-  <h2>LLM usage</h2>
+  <h2>AI usage</h2>
   {#if usage.error}<p class="error">{usage.error}</p>{/if}
   {#if usage.data}
     {const u = $derived(usage.data)}
     {const used = $derived(u.today.prompt_tokens + u.today.completion_tokens)}
     {const pct = $derived(u.max_daily_tokens ? Math.min(100, (used / u.max_daily_tokens) * 100) : 100)}
     <p>
-      Today (UTC): {used.toLocaleString()} of {u.max_daily_tokens.toLocaleString()} tokens{u.priced
+      Today (UTC): {used.toLocaleString("en")} of {u.max_daily_tokens.toLocaleString("en")} tokens{u.priced
         ? ` · $${u.today.usd.toFixed(4)} of $${u.max_daily_usd}`
         : ""}
     </p>
@@ -27,14 +27,14 @@
     {/if}
     <div class="table">
       <table class="grid">
-        <thead><tr><th>Day</th><th class="num">Calls</th><th class="num">Prompt</th><th class="num">Completion</th><th class="num">USD</th></tr></thead>
+        <thead><tr><th>Day</th><th class="num">Calls</th><th class="num">Tokens read</th><th class="num">Tokens written</th><th class="num">USD</th></tr></thead>
         <tbody>
           {#each u.days as d (d.day)}
             <tr>
               <td class="nowrap">{d.day}</td>
               <td class="num">{d.calls}</td>
-              <td class="num">{d.prompt_tokens.toLocaleString()}</td>
-              <td class="num">{d.completion_tokens.toLocaleString()}</td>
+              <td class="num">{d.prompt_tokens.toLocaleString("en")}</td>
+              <td class="num">{d.completion_tokens.toLocaleString("en")}</td>
               <td class="num">{d.usd.toFixed(4)}</td>
             </tr>
           {/each}

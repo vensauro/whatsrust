@@ -16,7 +16,13 @@
   import OpenItems from "./OpenItems.svelte";
   import Requests from "./Requests.svelte";
 
-  let { store, data }: { store: ChatStore; data: ChatData } = $props();
+  let { store, data, triaging, update }: {
+    store: ChatStore;
+    data: ChatData;
+    /** The summary is being updated. */
+    triaging: boolean;
+    update: () => unknown;
+  } = $props();
 
   const recap = $derived(store.recap);
   const tabs = $derived<[Tab, string][]>([
@@ -49,15 +55,16 @@
   {#if panel.tab === "summary"}
     {#if data.summary}
       {const s = $derived(data.summary)}
-      <Badge intent={s.intent} />
+      <Badge intent={data.chat.intent} />
       <p class="prose">{s.text}</p>
       <h3>Open items</h3>
       {#if s.open_items.length}<OpenItems items={s.open_items} />{:else}<p class="muted small">No open items.</p>{/if}
-      <p class="muted small">
-        v{s.versions} · {s.full ? "full" : "incremental"} · up to {fmtTime(s.last_message_ts)} · {s.model}
+      <p class="muted small" title="Version {s.versions}, {s.full ? 'written from scratch' : 'updated from the one before'}, by {s.model}">
+        Covers messages up to {fmtTime(s.last_message_ts)}
       </p>
     {:else}
-      <p class="muted">Not summarized yet. Use Re-triage to summarize now.</p>
+      <p class="muted">Not summarized yet.</p>
+      <button class="btn" disabled={triaging} onclick={update}>{triaging ? "Summarizing…" : "Summarize now"}</button>
     {/if}
     <h3>Summarize a period</h3>
     <div class="controls">

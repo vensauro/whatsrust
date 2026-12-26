@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { isTranscribing, transcribe, type ChatStore } from "../lib/chat.svelte";
-  import { fmtTime } from "../lib/format";
+  import { fmtClock, fmtDay } from "../lib/format";
   import { toast } from "../lib/ui.svelte";
 
   let { store }: { store: ChatStore } = $props();
@@ -55,11 +55,13 @@
       {store.loadingOlder ? "Loading…" : "Load older messages"}
     </button>
   {/if}
-  {#each store.messages as m (m.id)}
+  {#each store.messages as m, i (m.id)}
+    {const day = $derived(fmtDay(m.ts))}
+    {#if i === 0 || day !== fmtDay(store.messages[i - 1].ts)}<div class="day">{day}</div>{/if}
     <div class={["msg", { me: m.from_me, revoked: m.revoked }]}>
       <div class="meta">
         <span class="sender">{m.sender}</span>
-        <button class="time" title="Message ID: {m.id} (click to copy)" onclick={() => copyId(m.id)}>{fmtTime(m.ts)}</button>
+        <button class="time" title="Message ID: {m.id} (click to copy)" onclick={() => copyId(m.id)}>{fmtClock(m.ts)}</button>
       </div>
       <div class="text">{m.revoked ? "deleted" : m.text || `[${m.kind}]`}</div>
       {#if m.transcript && !m.revoked}<div class="transcript" title={m.kind === "video" ? "What the video shows" : "Transcript"}>{m.transcript}</div>{/if}
@@ -75,6 +77,7 @@
 
 <style>
   .messages { flex: 1; min-height: 0; overflow: auto; padding: 16px; display: flex; flex-direction: column; gap: 6px; }
+  .day { align-self: center; margin: 8px 0 2px; padding: 1px 10px; border-radius: 8px; background: var(--line); color: var(--muted); font-size: 11px; }
   .older { align-self: center; margin-bottom: 8px; }
   .msg {
     max-width: min(72%, 640px); padding: 6px 10px; border-radius: 10px; background: var(--panel);

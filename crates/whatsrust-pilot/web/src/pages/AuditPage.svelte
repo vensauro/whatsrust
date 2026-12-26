@@ -2,12 +2,18 @@
   const LABELS: Record<string, string> = { send_failed: "failed send", send: "sent", command: "command", agent: "agent job", files: "files" };
   const filter = $state({ kind: "all" });
   const PAGE = 100;
+
+  /** Which entries the page shows when it opens. */
+  export function showKind(kind: string) {
+    filter.kind = kind;
+  }
 </script>
 
 <script lang="ts">
   import { api } from "../lib/api";
   import { chatHref, clipText, fmtTime, prUrls } from "../lib/format";
-  import { onLive } from "../lib/live.svelte";
+  import { inbox } from "../lib/inbox.svelte";
+  import { changed, onLive } from "../lib/live.svelte";
   import { Resource } from "../lib/resource.svelte";
   import { attempt } from "../lib/ui.svelte";
   import type { AuditEntry, AuditPage } from "../lib/types";
@@ -32,6 +38,12 @@
     filter.kind = kind;
     older = [];
     end = false;
+  }
+
+  async function dismissFailed() {
+    const id = inbox.data?.last_failed_id;
+    await attempt(() => api("/api/failed/dismiss", { id }));
+    changed();
   }
 
   async function loadOlder() {
@@ -75,6 +87,12 @@
 <div class="page wide">
   <h2>Audit log</h2>
   <p class="muted">What the pilot did on your behalf: commands it ran, agent jobs, messages it sent, and sends that failed.</p>
+  {#if inbox.data?.failed_sends_24h}
+    <div class="error-box">
+      {inbox.data.failed_sends_24h} message(s) could not be sent in the last 24 hours.
+      <button class="btn" onclick={dismissFailed}>Dismiss</button>
+    </div>
+  {/if}
   {#if newest.error}<p class="error">{newest.error}</p>{/if}
   {#if newest.data}
     <div class="controls">

@@ -1,36 +1,44 @@
 <script lang="ts">
   import ChatList from "./components/ChatList.svelte";
+  import Menu from "./components/Menu.svelte";
   import Overlays from "./components/Overlays.svelte";
-  import { inbox } from "./lib/inbox.svelte";
+  import { chatName } from "./lib/format";
+  import { inbox, inboxChats, needCount } from "./lib/inbox.svelte";
   import { connect, live, onLive } from "./lib/live.svelte";
   import { router } from "./lib/router.svelte";
   import AuditPage from "./pages/AuditPage.svelte";
   import ChatPage from "./pages/ChatPage.svelte";
-  import DigestPage from "./pages/DigestPage.svelte";
   import JobPage from "./pages/JobPage.svelte";
   import JobsPage from "./pages/JobsPage.svelte";
   import RequestsPage from "./pages/RequestsPage.svelte";
   import SettingsPage from "./pages/SettingsPage.svelte";
+  import TodayPage from "./pages/TodayPage.svelte";
   import UsagePage from "./pages/UsagePage.svelte";
 
-  const NAV = [
-    ["inbox", "Inbox"],
-    ["digest", "Digest"],
-    ["requests", "Requests"],
-    ["jobs", "Jobs"],
-    ["usage", "Usage"],
-    ["audit", "Audit"],
-    ["settings", "Settings"],
-  ];
+  const NAV = [["inbox", "Inbox"], ["requests", "Requests"], ["jobs", "Jobs"]];
+  // Not daily work: behind "More" on wide screens.
+  const MORE = [["usage", "AI usage"], ["audit", "Audit log"], ["settings", "Settings"]];
 
   const route = $derived(router.route);
-  const section = $derived(route.view === "chat" ? "inbox" : route.view === "job" ? "jobs" : route.view);
+  const section = $derived(route.view === "chat" || route.view === "today" ? "inbox" : route.view === "job" ? "jobs" : route.view);
   const failed = $derived(inbox.data?.failed_sends_24h ?? 0);
+  const need = $derived(needCount(inbox.data));
+  const page = $derived.by(() => {
+    if (route.view === "chat") {
+      const { jid } = route;
+      return chatName(inboxChats(inbox.data).find((c) => c.jid === jid) ?? { jid, name: null });
+    }
+    if (route.view === "job") return `Job #${route.id}`;
+    if (route.view === "today") return "Today";
+    return [...NAV, ...MORE].find(([id]) => id === route.view)?.[1] ?? "Inbox";
+  });
   let menu = $state(false);
 
   $effect(connect);
   onLive(() => inbox.load("/api/inbox"));
 </script>
+
+<svelte:head><title>{need ? `(${need}) ` : ""}{page} · whatsrust pilot</title></svelte:head>
 
 {#snippet failedBadge()}
   {#if failed}
@@ -43,16 +51,28 @@
 <header class="topbar">
   <a class="brand" href="#/" onclick={() => (menu = false)}>whatsrust <span>pilot</span></a>
   <nav class={{ open: menu }} aria-label="Pages">
-    {#each NAV as [id, label] (id)}
+    {#each [...NAV, ...MORE] as [id, label], i (id)}
       <a
         href={id === "inbox" ? "#/" : `#/${id}`}
-        class={{ active: section === id }}
+        class={{ active: section === id, extra: i >= NAV.length }}
         aria-current={section === id ? "page" : undefined}
         onclick={() => (menu = false)}
       >
         {label}{#if id === "audit"}{@render failedBadge()}{/if}
       </a>
     {/each}
+    <span class="more">
+      <Menu label="More pages" title="Usage, audit log and settings" class={["more-btn", { active: MORE.some(([id]) => id === section) }]}>
+        {#snippet text()}More ▾{@render failedBadge()}{/snippet}
+        {#snippet children(close)}
+          {#each MORE as [id, label] (id)}
+            <a class={["item", { active: section === id }]} href="#/{id}" aria-current={section === id ? "page" : undefined} onclick={close}>
+              {label}{#if id === "audit"}{@render failedBadge()}{/if}
+            </a>
+          {/each}
+        {/snippet}
+      </Menu>
+    </span>
   </nav>
   <span class={["live", { on: live.connected }]} title={live.connected ? "Live updates on" : "Not connected to the pilot"}>
     ● {live.connected ? "" : "offline"}
@@ -62,7 +82,7 @@
 
 <div class="layout">
   {#if section === "inbox"}
-    <aside class={{ covered: route.view === "chat" }}>
+    <aside class={{ covered: route.view === "chat" || route.view === "today" }}>
       <ChatList current={route.view === "chat" ? route.jid : null} />
     </aside>
   {/if}
@@ -71,13 +91,12 @@
       {#key route.jid}<ChatPage jid={route.jid} />{/key}
     {:else if route.view === "job"}
       {#key route.id}<JobPage id={route.id} />{/key}
-    {:else if route.view === "digest"}<DigestPage />
     {:else if route.view === "requests"}<RequestsPage />
     {:else if route.view === "jobs"}<JobsPage />
     {:else if route.view === "usage"}<UsagePage />
     {:else if route.view === "audit"}<AuditPage />
     {:else if route.view === "settings"}<SettingsPage />
-    {:else}<p class="muted pad">Pick a chat.</p>
+    {:else}<TodayPage />
     {/if}
   </main>
 </div>
@@ -99,14 +118,17 @@
   }
   .live { margin-left: auto; color: var(--danger); font-size: 12px; }
   .live.on { color: var(--accent); }
-  .menu { display: none; }
+  .more :global(.more-btn) {
+    padding: 6px 10px; border: 0; border-radius: 6px; background: none; color: var(--muted); font: inherit; cursor: pointer; white-space: nowrap;
+  }
+  .more :global(.more-btn.active), .more :global(.more-btn:hover) { color: var(--text); background: var(--bg); }
+  .menu, .extra { display: none; }
   .layout { flex: 1; display: flex; min-height: 0; }
   aside {
     width: 340px; flex: none; display: flex; flex-direction: column; min-height: 0;
     background: var(--panel); border-right: 1px solid var(--line);
   }
   main { flex: 1; min-width: 0; overflow: auto; }
-  main.empty { display: grid; place-items: center; }
   @media (max-width: 1200px) { aside { width: 280px; } }
   @media (max-width: 900px) {
     .menu { display: block; }
@@ -116,6 +138,8 @@
     }
     nav.open { display: flex; }
     nav a { padding: 10px 12px; }
+    .extra { display: block; }
+    .more { display: none; }
     aside { width: 100%; }
     aside.covered, main.empty { display: none; }
   }

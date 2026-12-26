@@ -3,7 +3,7 @@
   import { api } from "../lib/api";
   import { changed, onLive } from "../lib/live.svelte";
   import { Resource } from "../lib/resource.svelte";
-  import { attempt } from "../lib/ui.svelte";
+  import { attempt, confirmed } from "../lib/ui.svelte";
   import type { ClientRequest } from "../lib/types";
 
   const list = new Resource<{ requests: ClientRequest[]; reminders: { id: number; line: string }[] }>();
@@ -17,7 +17,8 @@
     ["Closed in the last 30 days", all.filter((r) => !r.open)],
   ]);
 
-  async function cancel(id: number) {
+  async function cancel(id: number, line: string) {
+    if (!(await confirmed({ title: "Cancel this reminder?", quote: line, ok: "Cancel reminder", cancel: "Keep it", danger: true }))) return;
     await attempt(() => api("/api/reminder/cancel", { id }));
     changed();
   }
@@ -42,7 +43,7 @@
     {#if list.data.reminders.length}
       <ul class="plain">
         {#each list.data.reminders as r (r.id)}
-          <li class="box">⏰ {r.line} <button class="link small" onclick={() => cancel(r.id)}>Cancel</button></li>
+          <li class="box reminder"><span>⏰ {r.line}</span> <button class="btn" onclick={() => cancel(r.id, r.line)}>Cancel</button></li>
         {/each}
       </ul>
     {:else}
@@ -52,3 +53,7 @@
     <p class="muted">Loading…</p>
   {/if}
 </div>
+
+<style>
+  .reminder { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+</style>
