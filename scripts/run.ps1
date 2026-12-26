@@ -40,6 +40,7 @@ Stop-RepoProcess 'whatsrust' $true $instanceDir
 if (-not $NoBuild) {
     & cargo @(Get-DaemonBuildArgs $Release $Cuda)
     if ($LASTEXITCODE -ne 0) { Write-Host 'Daemon build failed.' -ForegroundColor Red; exit $LASTEXITCODE }
+    Build-WebUi
     $pilotArgs = @('build', '-p', 'whatsrust-pilot')
     if ($Release) { $pilotArgs += '--release' }
     & cargo @pilotArgs

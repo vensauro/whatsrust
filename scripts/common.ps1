@@ -106,6 +106,33 @@ function Get-DaemonBuildArgs([bool]$Release, [bool]$Cuda) {
     $a
 }
 
+# Build the pilot's web UI (crates\whatsrust-pilot\web) into web\dist, which cargo embeds in the
+# binary. Without Node.js, or when the packages cannot be downloaded, the committed dist is used.
+# Exits when the build itself fails.
+function Build-WebUi {
+    if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
+        Write-Host 'Node.js not found: using the web UI already built in web\dist.' -ForegroundColor Yellow
+        return
+    }
+    Push-Location (Join-Path $RepoRoot 'crates\whatsrust-pilot\web')
+    try {
+        # npm writes node_modules\.package-lock.json at the end of an install.
+        $lock = Get-Item 'package-lock.json'
+        $installed = Get-Item 'node_modules\.package-lock.json' -Force -ErrorAction SilentlyContinue
+        if (-not $installed -or $installed.LastWriteTime -lt $lock.LastWriteTime) {
+            & npm ci --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host 'Could not install the web UI packages: using the one already built in web\dist.' -ForegroundColor Yellow
+                return
+            }
+        }
+        & npm run build
+        if ($LASTEXITCODE -ne 0) { Write-Host 'Web UI build failed.' -ForegroundColor Red; exit $LASTEXITCODE }
+    } finally {
+        Pop-Location
+    }
+}
+
 function Write-TranscriptionStatus {
     $key = if ($env:WHISPER_API_KEY) { $env:WHISPER_API_KEY } else { $env:OPENAI_API_KEY }
     if ($env:WHISPER_AUTO -in @('0', 'false', 'off', 'no')) {

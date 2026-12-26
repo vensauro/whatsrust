@@ -1,4 +1,5 @@
-//! Web UI: a small std-only HTTP server with the frontend embedded in the binary.
+//! Web UI: a small std-only HTTP server with the frontend (Svelte, `web/`) embedded in the binary.
+//! `web/dist` is its committed build: run `npm run build` in `web/` after changing the sources.
 //!
 //! Security model:
 //! - Loopback bind (default): no token, but the `Host` header must name the bind address or
@@ -8,8 +9,8 @@
 //!   `/?token=...` sets (HttpOnly, SameSite=Strict).
 //! - Every POST needs the `X-Pilot: 1` header and a JSON body. Browsers cannot send a custom
 //!   header cross-origin without a CORS preflight, which this server never approves.
-//! - Strict CSP: only this origin's own script and style; the UI renders text with
-//!   `textContent`, never as HTML.
+//! - Strict CSP: only this origin's own script and style; the UI renders text as text,
+//!   never as HTML (no `{@html}`).
 //!
 //! Live updates: `/api/events` emits `changed` whenever another connection commits to
 //! `pilot.db` (SQLite `PRAGMA data_version`), and the page refetches what it shows.
@@ -32,9 +33,9 @@ use crate::jobs::Request as JobRequest;
 use crate::requests;
 use crate::triage::{utc_day, Outcome, Triage};
 
-const INDEX_HTML: &str = include_str!("../web/index.html");
-const APP_JS: &str = include_str!("../web/app.js");
-const APP_CSS: &str = include_str!("../web/app.css");
+const INDEX_HTML: &str = include_str!("../web/dist/index.html");
+const APP_JS: &str = include_str!("../web/dist/app.js");
+const APP_CSS: &str = include_str!("../web/dist/app.css");
 
 const MAX_CONNECTIONS: usize = 32;
 const MAX_HEAD: usize = 16 * 1024;

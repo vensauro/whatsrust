@@ -340,6 +340,18 @@ agent.
 
 ## Web UI
 
+The sources are in `web/` (Svelte 5, TypeScript, Vite). `web/dist` is the committed build that
+goes into the binary, so building the pilot needs no Node.js; the run scripts rebuild it when
+Node.js is installed. To change the UI, in `crates/whatsrust-pilot/web`:
+
+```
+npm ci
+npm run dev      # live reload, against the pilot on 127.0.0.1:7280 (PILOT_URL): sends are real
+npm run check    # types
+npm test
+npm run build    # updates dist/, commit it with the sources
+```
+
 `pilot.bind` defaults to `127.0.0.1:7280`. Without `pilot.ui_token_env` there is no login,
 so the UI must stay on loopback. To listen on another address, set `pilot.ui_token_env` to
 a variable holding a token and open the UI once with `/?token=<token>`; it then sets a
