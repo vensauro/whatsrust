@@ -97,12 +97,10 @@ function Stop-RepoProcess([string]$Name, [bool]$Restart, [string]$InstanceDir) {
     $running | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue
 }
 
-# cargo build arguments for the daemon: local Whisper when WHISPER_MODEL_PATH is set.
-function Get-DaemonBuildArgs([bool]$Release, [bool]$Cuda) {
+# cargo build arguments for the daemon (tinyasr is always built in).
+function Get-DaemonBuildArgs([bool]$Release) {
     $a = @('build', '-p', 'whatsrust', '--bin', 'whatsrust')
     if ($Release) { $a += '--release' }
-    if ($Cuda) { $a += @('--features', 'local-whisper-cuda') }
-    elseif ($env:WHISPER_MODEL_PATH) { $a += @('--features', 'local-whisper') }
     $a
 }
 
@@ -134,21 +132,32 @@ function Build-WebUi {
 }
 
 function Write-TranscriptionStatus {
-    $key = if ($env:WHISPER_API_KEY) { $env:WHISPER_API_KEY } else { $env:OPENAI_API_KEY }
-    if ($env:WHISPER_AUTO -in @('0', 'false', 'off', 'no')) {
-        Write-Host 'Audio transcription: off (WHISPER_AUTO)' -ForegroundColor DarkGray
-    } elseif ($env:WHISPER_MODEL_PATH) {
-        if (-not (Test-Path $env:WHISPER_MODEL_PATH)) {
-            Write-Host "Audio transcription: model not found at $env:WHISPER_MODEL_PATH" -ForegroundColor Red
-        } else {
-            Write-Host "Audio transcription: on (local Whisper, $(Split-Path -Leaf $env:WHISPER_MODEL_PATH))" -ForegroundColor DarkGray
-        }
-    } elseif ($key -or $env:WHISPER_CMD) {
-        $url = if ($env:WHISPER_API_URL) { $env:WHISPER_API_URL } else { 'OpenAI Whisper' }
-        Write-Host "Audio transcription: on ($url)" -ForegroundColor DarkGray
-    } else {
-        Write-Host 'Audio transcription: not configured (set WHISPER_MODEL_PATH or WHISPER_API_KEY in .env)' -ForegroundColor DarkGray
+    $auto = if ($env:TINYASR_AUTO) { $env:TINYASR_AUTO } else { $env:WHISPER_AUTO }
+    if ($auto -in @('0', 'false', 'off', 'no')) {
+        Write-Host 'Audio transcription: off (TINYASR_AUTO)' -ForegroundColor DarkGray
+        return
     }
+    $asr = $null
+    if ($env:TINYASR_MODEL_PATH) {
+        if (Test-Path $env:TINYASR_MODEL_PATH) { $asr = Get-Item $env:TINYASR_MODEL_PATH }
+        else { Write-Host "Audio transcription: model not found at $env:TINYASR_MODEL_PATH" -ForegroundColor Red; return }
+    } else {
+        $dir = if ($env:TINYASR_MODEL_DIR) { $env:TINYASR_MODEL_DIR } else { Join-Path $RepoRoot 'models\tinyasr' }
+        if (Test-Path $dir) {
+            $asr = Get-ChildItem -Path $dir -Filter '*.tzf' -File | Sort-Object Name | Select-Object -First 1
+        }
+    }
+    if (-not $asr) {
+        Write-Host 'Audio transcription: not configured (set TINYASR_MODEL_DIR or TINYASR_MODEL_PATH in .env)' -ForegroundColor DarkGray
+        return
+    }
+    $vad = if ($env:TINYASR_VAD_PATH) { $env:TINYASR_VAD_PATH } else { Join-Path $asr.DirectoryName 'silero_vad.onnx' }
+    if (-not (Test-Path $vad)) {
+        Write-Host "Audio transcription: silero_vad.onnx not found at $vad" -ForegroundColor Red
+        return
+    }
+    $lang = if ($env:TINYASR_LANGUAGE) { $env:TINYASR_LANGUAGE } elseif ($env:WHISPER_LANGUAGE) { $env:WHISPER_LANGUAGE } else { 'auto' }
+    Write-Host "Audio transcription: on (tinyasr, $($asr.Name), lang: $lang)" -ForegroundColor DarkGray
 }
 
 # Defaults shared by the daemon and the pilot.

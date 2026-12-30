@@ -1,11 +1,10 @@
-//! Audio transcription with Whisper using a strictly sequential, single-worker queue.
+//! Local audio transcription with `tinyasr` using a strictly sequential, single-worker queue.
 //!
 //! Features:
 //! - Strictly 1 transcription running at a time (FIFO queue)
-//! - Backends:
-//!   1. OpenAI-compatible Whisper API (`WHISPER_API_KEY` / `OPENAI_API_KEY`, optional `WHISPER_API_URL`, `WHISPER_MODEL`)
-//!   2. Local Whisper CLI / binary (`WHISPER_CMD` or `whisper-cli` / `whisper` in PATH)
-//! - Optional audio format conversion via `ffmpeg` if needed
+//! - Pure Rust, on-device speech recognition via `tinyasr` (INT4 `.tzf` model + `silero_vad.onnx`,
+//!   plus optional `tinylid.bin` for automatic language detection and `tinypar.tpar` for paragraphing)
+//! - Audio decoding to 16 kHz mono f32 PCM via `ffmpeg`
 //! - Synchronous or asynchronous job execution and status tracking
 
 use std::collections::{HashMap, VecDeque};
@@ -23,18 +22,18 @@ use tracing::{info, warn};
 /// User-configurable options for transcription.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TranscriptionOptions {
-    /// Target language code (e.g. "en", "pt", "es"). Auto-detected if omitted.
+    /// Target language code (e.g. "en", "pt", "es", "it"). Auto-detected via `tinylid` if omitted.
     pub language: Option<String>,
-    /// Optional guiding prompt for vocabulary/formatting.
+    /// Optional guiding context/vocabulary words to bias beam search.
     pub prompt: Option<String>,
-    /// Model name (defaults to "whisper-1" for API, or model path for local CLI).
+    /// Optional `.tzf` model path or filename inside `TINYASR_MODEL_DIR`.
     pub model: Option<String>,
-    /// Sampling temperature (0.0 to 1.0).
+    /// Unused by `tinyasr` (kept for REST/MCP API compatibility).
     pub temperature: Option<f32>,
 }
 
 impl TranscriptionOptions {
-    /// Fill what the caller left out from the environment: `WHISPER_LANGUAGE` for the language.
+    /// Fill what the caller left out from the environment: `TINYASR_LANGUAGE` (fallback: `WHISPER_LANGUAGE`).
     /// Applied to every job, whether it came from auto-transcription, the API, the CLI or MCP.
     pub fn with_env_defaults(mut self) -> Self {
         if self
@@ -42,9 +41,8 @@ impl TranscriptionOptions {
             .as_deref()
             .map_or(true, |l| l.trim().is_empty())
         {
-            self.language = std::env::var("WHISPER_LANGUAGE")
-                .ok()
-                .filter(|l| !l.trim().is_empty());
+            self.language = env_non_empty("TINYASR_LANGUAGE")
+                .or_else(|| env_non_empty("WHISPER_LANGUAGE"));
         }
         self
     }
@@ -127,7 +125,7 @@ impl TranscriptionQueue {
         let worker_counter = queue_counter.clone();
 
         tokio::spawn(async move {
-            info!("transcription queue worker started (concurrency: 1)");
+            info!("transcription queue worker started (concurrency: 1, backend: tinyasr)");
 
             while let Some(job) = rx.recv().await {
                 worker_counter.fetch_sub(1, Ordering::Relaxed);
@@ -147,22 +145,27 @@ impl TranscriptionQueue {
                 info!(job_id = %job.job_id, path = %job.audio_path.display(), "processing transcription job");
 
                 // Execute transcription strictly one at a time
-                let res = execute_whisper_transcription(&job.audio_path, &job.options).await;
+                let res = execute_transcription(&job.audio_path, &job.options).await;
 
                 // Update status to Completed or Failed
                 let now = chrono::Utc::now().timestamp();
                 match res {
-                    Ok(text) => {
+                    Ok(out) => {
                         let result = TranscriptionResult {
                             job_id: job.job_id.clone(),
-                            text,
-                            language: job.options.language.clone(),
-                            duration_secs: None,
+                            text: out.text,
+                            language: out.language.or_else(|| job.options.language.clone()),
+                            duration_secs: Some(out.duration_secs),
                             source_path: job.audio_path.to_string_lossy().to_string(),
                             completed_at: now,
                         };
 
-                        info!(job_id = %job.job_id, "transcription job completed successfully");
+                        info!(
+                            job_id = %job.job_id,
+                            lang = result.language.as_deref().unwrap_or("?"),
+                            secs = format!("{:.1}", out.duration_secs),
+                            "transcription job completed successfully"
+                        );
 
                         let mut s = worker_state.write();
                         s.jobs.insert(
@@ -178,7 +181,7 @@ impl TranscriptionQueue {
                         }
                     }
                     Err(e) => {
-                        let err_msg = e.to_string();
+                        let err_msg = format!("{e:#}");
                         warn!(job_id = %job.job_id, error = %err_msg, "transcription job failed");
 
                         let mut s = worker_state.write();
@@ -328,28 +331,21 @@ impl Default for TranscriptionQueue {
     }
 }
 
-/// Whether a Whisper backend (API key or local CLI) is available.
-pub fn whisper_configured() -> bool {
-    local_model_path().is_some()
-        || std::env::var("WHISPER_API_KEY")
-            .or_else(|_| std::env::var("OPENAI_API_KEY"))
-            .is_ok_and(|k| !k.trim().is_empty())
-        || find_local_whisper_command().is_some()
+/// Whether `tinyasr` model files (`.tzf` + `silero_vad.onnx`) are available.
+pub fn tinyasr_configured() -> bool {
+    resolve_model_paths(None).is_ok()
 }
 
-/// Whether transcription runs on this computer. With a local model there is no fallback to an
-/// API; the local CLI is used only without an API key.
+/// Whether transcription runs on this computer (`tinyasr` is always local when configured).
 pub fn transcribes_locally() -> bool {
-    let api_key = ["WHISPER_API_KEY", "OPENAI_API_KEY"]
-        .iter()
-        .any(|k| std::env::var(k).is_ok());
-    local_model_path().is_some() || (!api_key && find_local_whisper_command().is_some())
+    tinyasr_configured()
 }
 
-/// Whether received audio should be transcribed automatically: Whisper is configured and
-/// `WHISPER_AUTO` is not set to `0`, `false` or `off`.
+/// Whether received audio should be transcribed automatically: `tinyasr` models are present and
+/// `TINYASR_AUTO` (or `WHISPER_AUTO`) is not set to `0`, `false`, `off`, or `no`.
 pub fn auto_transcribe_enabled() -> bool {
-    let off = std::env::var("WHISPER_AUTO")
+    let off = env_non_empty("TINYASR_AUTO")
+        .or_else(|| env_non_empty("WHISPER_AUTO"))
         .map(|v| {
             matches!(
                 v.trim().to_ascii_lowercase().as_str(),
@@ -357,10 +353,10 @@ pub fn auto_transcribe_enabled() -> bool {
             )
         })
         .unwrap_or(false);
-    !off && whisper_configured()
+    !off && tinyasr_configured()
 }
 
-/// Options for automatic transcription: language from `WHISPER_LANGUAGE`, if set.
+/// Options for automatic transcription: language from `TINYASR_LANGUAGE`, if set.
 fn auto_options() -> TranscriptionOptions {
     TranscriptionOptions::default().with_env_defaults()
 }
@@ -429,7 +425,7 @@ pub fn spawn_auto_transcriber(
                 continue;
             }
             if !announced {
-                info!("auto-transcribing received audio with Whisper (set WHISPER_AUTO=0 to turn off)");
+                info!("auto-transcribing received audio with tinyasr (set TINYASR_AUTO=0 to turn off)");
                 announced = true;
             }
             // Already written by the bridge before the event; returns the existing path.
@@ -474,103 +470,171 @@ fn generate_job_id() -> String {
     format!("tx_{ts}_{hex}")
 }
 
-/// Execute whisper transcription using either API or local binary.
-async fn execute_whisper_transcription(
-    audio_path: &Path,
-    options: &TranscriptionOptions,
-) -> Result<String> {
-    if !audio_path.exists() {
-        anyhow::bail!("audio file not found: {}", audio_path.display());
-    }
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
 
-    // 0. Local ggml model (whisper.cpp in-process) wins when configured: no API involved.
-    if let Some(model) = local_model_path() {
-        #[cfg(feature = "local-whisper")]
-        {
-            let wav = decode_to_16k_mono(audio_path).await?;
-            let opts = options.clone();
-            return tokio::task::spawn_blocking(move || local::transcribe(&model, &wav, &opts))
-                .await
-                .map_err(|e| anyhow::anyhow!("local whisper task panicked: {e}"))?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModelPaths {
+    asr: PathBuf,
+    vad: PathBuf,
+    lid: Option<PathBuf>,
+    para: Option<PathBuf>,
+}
+
+/// Resolve `tinyasr` model paths from env vars (`TINYASR_MODEL_DIR`, `TINYASR_MODEL_PATH`,
+/// `TINYASR_VAD_PATH`, `TINYASR_LID_PATH`, `TINYASR_PARA_PATH`) or the default `models/tinyasr/` dir.
+fn resolve_model_paths(model_override: Option<&str>) -> Result<ModelPaths> {
+    let env_dir = env_non_empty("TINYASR_MODEL_DIR").map(PathBuf::from);
+    let env_asr = env_non_empty("TINYASR_MODEL_PATH").map(PathBuf::from);
+
+    let base_dir = env_dir
+        .clone()
+        .or_else(|| env_asr.as_deref().and_then(|p| p.parent()).map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("models/tinyasr"));
+
+    let asr = if let Some(m) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let direct = PathBuf::from(m);
+        if direct.is_file() {
+            direct
+        } else {
+            let in_dir = base_dir.join(m);
+            if in_dir.is_file() {
+                in_dir
+            } else {
+                let with_ext = base_dir.join(format!("{m}.tzf"));
+                if with_ext.is_file() {
+                    with_ext
+                } else {
+                    anyhow::bail!(
+                        "tinyasr model '{m}' not found (checked {}, {}, {})",
+                        direct.display(),
+                        in_dir.display(),
+                        with_ext.display()
+                    );
+                }
+            }
         }
-        #[cfg(not(feature = "local-whisper"))]
+    } else if let Some(p) = env_asr {
+        if !p.is_file() {
+            anyhow::bail!("TINYASR_MODEL_PATH not found: {}", p.display());
+        }
+        p
+    } else {
+        find_tzf_in_dir(&base_dir).with_context(|| {
+            format!(
+                "no .tzf model found in {} (set TINYASR_MODEL_DIR or TINYASR_MODEL_PATH)",
+                base_dir.display()
+            )
+        })?
+    };
+
+    let model_dir = asr
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or(base_dir);
+
+    let vad = env_non_empty("TINYASR_VAD_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| model_dir.join("silero_vad.onnx"));
+    if !vad.is_file() {
         anyhow::bail!(
-            "WHISPER_MODEL_PATH is set ({}) but this build has no local Whisper; \
-             build with `--features local-whisper` (scripts/run-daemon.ps1 does it when WHISPER_MODEL_PATH is set)",
-            model.display()
+            "tinyasr requires silero_vad.onnx at {} (or set TINYASR_VAD_PATH)",
+            vad.display()
         );
     }
 
-    // 1. Try OpenAI-compatible API if API key is provided via env
-    let api_key = std::env::var("WHISPER_API_KEY")
-        .or_else(|_| std::env::var("OPENAI_API_KEY"))
-        .ok();
-
-    if let Some(key) = api_key {
-        let api_url = std::env::var("WHISPER_API_URL")
-            .unwrap_or_else(|_| "https://api.openai.com/v1/audio/transcriptions".to_string());
-        let model = options
-            .model
-            .clone()
-            .or_else(|| std::env::var("WHISPER_MODEL").ok())
-            .unwrap_or_else(|| "whisper-1".to_string());
-
-        // A chat-completions URL: an LLM that takes audio input (e.g. Gemini's
-        // OpenAI-compatible endpoint), which has no `/audio/transcriptions` route.
-        if is_chat_url(&api_url) {
-            let wav = maybe_convert_to_wav(audio_path).await?;
-            if wav.is_none() && !has_extension(audio_path, &["wav", "mp3"]) {
-                anyhow::bail!(
-                    "chat-completions transcription needs ffmpeg to convert {} to WAV",
-                    audio_path.display()
-                );
+    let lid = match env_non_empty("TINYASR_LID_PATH") {
+        Some(p) => {
+            let pb = PathBuf::from(p);
+            if !pb.is_file() {
+                anyhow::bail!("TINYASR_LID_PATH not found: {}", pb.display());
             }
-            let target = wav.clone().unwrap_or_else(|| audio_path.to_path_buf());
-            let opts = options.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                call_chat_transcription(&api_url, &key, &model, &target, &opts)
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("API task panicked: {e}"));
-            if let Some(temp) = wav {
-                let _ = tokio::fs::remove_file(temp).await;
-            }
-            return res?;
+            Some(pb)
         }
+        None => {
+            let p = model_dir.join("tinylid.bin");
+            p.is_file().then_some(p)
+        }
+    };
 
-        let path_clone = audio_path.to_path_buf();
-        let opts = options.clone();
+    let para = match env_non_empty("TINYASR_PARA_PATH") {
+        Some(p) => {
+            let pb = PathBuf::from(p);
+            if !pb.is_file() {
+                anyhow::bail!("TINYASR_PARA_PATH not found: {}", pb.display());
+            }
+            Some(pb)
+        }
+        None => {
+            let p = model_dir.join("tinypar.tpar");
+            p.is_file().then_some(p)
+        }
+    };
 
-        return tokio::task::spawn_blocking(move || {
-            call_whisper_api(&api_url, &key, &model, &path_clone, &opts)
+    Ok(ModelPaths {
+        asr,
+        vad,
+        lid,
+        para,
+    })
+}
+
+fn find_tzf_in_dir(dir: &Path) -> Result<PathBuf> {
+    let entries = std::fs::read_dir(dir)
+        .with_context(|| format!("failed to read tinyasr model dir {}", dir.display()))?;
+    let mut tzf_files: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("tzf"))
         })
-        .await
-        .map_err(|e| anyhow::anyhow!("API task panicked: {e}"))?;
-    }
-
-    // 2. Try local Whisper CLI if configured or present
-    if let Some(whisper_cmd) = find_local_whisper_command() {
-        return call_local_whisper(&whisper_cmd, audio_path, options).await;
-    }
-
-    // 3. Neither configured - provide clear setup instructions
-    anyhow::bail!(
-        "Whisper is not configured. Please set WHISPER_API_KEY or OPENAI_API_KEY (optional: WHISPER_API_URL, WHISPER_MODEL), \
-         or install a local whisper CLI and set WHISPER_CMD (e.g. WHISPER_CMD=whisper-cli)."
-    )
+        .collect();
+    tzf_files.sort();
+    tzf_files
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("no .tzf file in {}", dir.display()))
 }
 
-/// `WHISPER_MODEL_PATH`: a ggml Whisper model for in-process transcription.
-fn local_model_path() -> Option<PathBuf> {
-    std::env::var("WHISPER_MODEL_PATH")
-        .ok()
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
+struct TranscribeOutput {
+    text: String,
+    language: Option<String>,
+    duration_secs: f32,
 }
 
-/// Decode any audio to 16 kHz mono f32 samples with ffmpeg (what whisper.cpp wants).
-#[cfg(feature = "local-whisper")]
+/// Execute local `tinyasr` transcription.
+async fn execute_transcription(
+    audio_path: &Path,
+    options: &TranscriptionOptions,
+) -> Result<TranscribeOutput> {
+    if !audio_path.exists() {
+        anyhow::bail!("audio file not found: {}", audio_path.display());
+    }
+    let paths = resolve_model_paths(options.model.as_deref())?;
+    let samples = decode_to_16k_mono(audio_path).await?;
+    let duration_secs = samples.len() as f32 / tinyasr::SAMPLE_RATE as f32;
+    let opts = options.clone();
+
+    let (text, language) =
+        tokio::task::spawn_blocking(move || engine::transcribe(&paths, &samples, &opts))
+            .await
+            .map_err(|e| anyhow::anyhow!("tinyasr task panicked: {e}"))??;
+
+    Ok(TranscribeOutput {
+        text,
+        language,
+        duration_secs,
+    })
+}
+
+/// Decode any audio to 16 kHz mono f32 samples with ffmpeg (what `tinyasr` expects).
 async fn decode_to_16k_mono(audio_path: &Path) -> Result<Vec<f32>> {
     let out = tokio::process::Command::new("ffmpeg")
         .args(["-nostdin", "-loglevel", "error", "-i"])
@@ -578,7 +642,7 @@ async fn decode_to_16k_mono(audio_path: &Path) -> Result<Vec<f32>> {
         .args(["-ar", "16000", "-ac", "1", "-f", "f32le", "pipe:1"])
         .output()
         .await
-        .context("failed to run ffmpeg (needed for local Whisper)")?;
+        .context("failed to run ffmpeg (needed to decode audio for tinyasr)")?;
     if !out.status.success() {
         anyhow::bail!(
             "ffmpeg could not decode {}: {}",
@@ -593,457 +657,160 @@ async fn decode_to_16k_mono(audio_path: &Path) -> Result<Vec<f32>> {
         .collect())
 }
 
-/// whisper.cpp in-process. The model is loaded on first use and kept for later jobs.
-#[cfg(feature = "local-whisper")]
-mod local {
-    use std::path::{Path, PathBuf};
-
+/// `tinyasr` in-process engine. Models are loaded on first use and cached for subsequent jobs.
+mod engine {
     use anyhow::{Context, Result};
     use parking_lot::Mutex;
-    use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
-    use super::TranscriptionOptions;
+    use super::{ModelPaths, TranscriptionOptions};
 
-    static MODEL: Mutex<Option<(PathBuf, WhisperContext)>> = Mutex::new(None);
+    struct LoadedEngine {
+        paths: ModelPaths,
+        models: tinyasr::Models,
+        lid: Option<tinyasr::lid::Model>,
+    }
+
+    static ENGINE: Mutex<Option<LoadedEngine>> = Mutex::new(None);
 
     pub fn transcribe(
-        model: &Path,
+        paths: &ModelPaths,
         samples: &[f32],
         options: &TranscriptionOptions,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<String>)> {
         if samples.is_empty() {
-            return Ok(String::new());
+            return Ok((String::new(), options.language.clone()));
         }
-        let mut guard = MODEL.lock();
-        if guard.as_ref().map(|(p, _)| p.as_path()) != Some(model) {
-            if !model.is_file() {
-                anyhow::bail!("Whisper model not found: {}", model.display());
-            }
-            let started = std::time::Instant::now();
-            let ctx = WhisperContext::new_with_params(model, WhisperContextParameters::default())
-                .map_err(|e| {
-                anyhow::anyhow!("failed to load Whisper model {}: {e}", model.display())
-            })?;
-            tracing::info!(model = %model.display(), ms = started.elapsed().as_millis() as u64, "local Whisper model loaded");
-            *guard = Some((model.to_path_buf(), ctx));
-        }
-        let (_, ctx) = guard.as_ref().expect("model loaded above");
-        let mut state = ctx
-            .create_state()
-            .context("failed to create Whisper state")?;
 
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        params.set_print_progress(false);
-        params.set_print_special(false);
-        params.set_print_realtime(false);
-        params.set_print_timestamps(false);
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get() as i32)
-            .unwrap_or(4);
-        params.set_n_threads(threads.clamp(1, 8));
-        // whisper.cpp assumes English when no language is set (and then translates other
-        // languages): without one, ask it to detect the language instead.
-        let lang = options
+        let mut guard = ENGINE.lock();
+        if guard.as_ref().map(|e| &e.paths) != Some(paths) {
+            let started = std::time::Instant::now();
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 8);
+
+            let mut models = tinyasr::Models::load_file(&paths.asr, &paths.vad).map_err(|e| {
+                anyhow::anyhow!("failed to load tinyasr model {}: {e}", paths.asr.display())
+            })?;
+            models.set_threads(threads);
+
+            if let Some(ref para_path) = paths.para {
+                models.set_para_file(Some(para_path)).map_err(|e| {
+                    anyhow::anyhow!("failed to load tinypar {}: {e}", para_path.display())
+                })?;
+            }
+
+            let lid = if let Some(ref lid_path) = paths.lid {
+                let lid_bytes = std::fs::read(lid_path)
+                    .with_context(|| format!("failed to read tinylid {}", lid_path.display()))?;
+                let vad_bytes = std::fs::read(&paths.vad)
+                    .with_context(|| format!("failed to read vad {}", paths.vad.display()))?;
+                let mut lid_model = tinyasr::lid::Model::from_bytes(&lid_bytes).map_err(|e| {
+                    anyhow::anyhow!("failed to load tinylid {}: {e}", lid_path.display())
+                })?;
+                lid_model
+                    .set_vad(&vad_bytes)
+                    .map_err(|e| anyhow::anyhow!("failed to bind vad to tinylid: {e}"))?;
+                lid_model.set_threads(threads);
+                Some(lid_model)
+            } else {
+                None
+            };
+
+            tracing::info!(
+                model = %paths.asr.display(),
+                langs = %models.langs().join(","),
+                lid = lid.is_some(),
+                para = paths.para.is_some(),
+                threads,
+                ms = started.elapsed().as_millis() as u64,
+                "tinyasr models loaded"
+            );
+
+            *guard = Some(LoadedEngine {
+                paths: paths.clone(),
+                models,
+                lid,
+            });
+        }
+
+        let loaded = guard.as_ref().expect("engine loaded above");
+        let model_langs = loaded.models.langs();
+
+        let lang = if let Some(explicit) = options
             .language
             .as_deref()
-            .map(normalize_language)
-            .unwrap_or_else(|| "auto".into());
-        params.set_language(Some(&lang));
-        if let Some(p) = options.prompt.as_deref() {
-            params.set_initial_prompt(p);
-        }
-        if let Some(t) = options.temperature {
-            params.set_temperature(t);
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            normalize_language(explicit)
+        } else if model_langs.len() == 1 {
+            model_langs[0].to_string()
+        } else if let Some(ref lid) = loaded.lid {
+            match lid.detect(samples, &model_langs) {
+                Some((detected, prob)) => {
+                    tracing::debug!(lang = %detected, prob = format!("{prob:.2}"), "tinylid detected language");
+                    detected
+                }
+                None => {
+                    tracing::debug!(
+                        fallback = model_langs[0],
+                        "tinylid found no speech; using fallback language"
+                    );
+                    model_langs[0].to_string()
+                }
+            }
+        } else {
+            anyhow::bail!(
+                "tinyasr model has multiple languages ({}) and no language was specified; \
+                 place tinylid.bin alongside the model for auto-detection or set TINYASR_LANGUAGE",
+                model_langs.join(", ")
+            );
+        };
+
+        let mut tx = tinyasr::Transcription::new(&loaded.models, &lang, tinyasr::DEFAULT_BEAM)
+            .map_err(|e| anyhow::anyhow!("failed to start tinyasr transcription: {e}"))?;
+
+        if let Some(prompt) = options
+            .prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tx.set_context(&[(prompt, 1.0)], 0.0);
         }
 
-        state
-            .full(params, samples)
-            .map_err(|e| anyhow::anyhow!("Whisper inference failed: {e}"))?;
+        let resolved_lang = tx.lang().to_string();
+        tx.push(samples);
+        tx.finish();
+
         let mut text = String::new();
-        for segment in state.as_iter() {
-            text.push_str(&segment.to_string());
-            text.push(' ');
-        }
-        Ok(super::clean_transcript(&text))
-    }
-
-    fn normalize_language(l: &str) -> String {
-        match l.trim().to_ascii_lowercase().as_str() {
-            "pt-br" | "pt-pt" | "portuguese" => "pt".into(),
-            "en-us" | "en-gb" | "english" => "en".into(),
-            "spanish" => "es".into(),
-            other => other.into(),
-        }
-    }
-}
-
-/// Drop Whisper's usual output on silence (`[Música]`, "Obrigado por assistir", ...) and tidy spaces.
-fn clean_transcript(raw: &str) -> String {
-    let mut text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    for tag in [
-        "[Música]",
-        "[música]",
-        "(Música)",
-        "(música)",
-        "[Music]",
-        "[music]",
-        "(music)",
-        "[silence]",
-        "[BLANK_AUDIO]",
-        "♪",
-    ] {
-        text = text.replace(tag, "");
-    }
-    let text = text.trim().to_string();
-    let bare: String = text
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-        .collect();
-    let bare = bare.split_whitespace().collect::<Vec<_>>().join(" ");
-    const SILENCE: [&str; 5] = [
-        "obrigado por assistir",
-        "obrigada por assistir",
-        "thank you for watching",
-        "legendas pela comunidade amaraorg",
-        "",
-    ];
-    if SILENCE.contains(&bare.as_str()) {
-        return String::new();
-    }
-    text
-}
-
-fn is_chat_url(url: &str) -> bool {
-    url.trim_end_matches('/').ends_with("/chat/completions")
-}
-
-fn has_extension(path: &Path, exts: &[&str]) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
-}
-
-/// The instruction sent with the audio to a chat-completions model.
-fn chat_transcription_prompt(options: &TranscriptionOptions) -> String {
-    let mut p = String::from(
-        "Transcribe this audio verbatim, in the language it is spoken. \
-         Answer with only the transcript: no title, quotes, notes or translation. \
-         If there is no speech, answer with nothing.",
-    );
-    if let Some(lang) = &options.language {
-        p.push_str(&format!(" The audio is most likely in language '{lang}'."));
-    }
-    if let Some(hint) = &options.prompt {
-        p.push_str(&format!(" Context: {hint}"));
-    }
-    p
-}
-
-/// Transcribe through an OpenAI-compatible chat-completions endpoint with `input_audio`.
-fn call_chat_transcription(
-    url: &str,
-    api_key: &str,
-    model: &str,
-    audio_path: &Path,
-    options: &TranscriptionOptions,
-) -> Result<String> {
-    use base64::Engine;
-    let bytes = std::fs::read(audio_path)
-        .with_context(|| format!("failed to read audio file {}", audio_path.display()))?;
-    let format = if has_extension(audio_path, &["mp3"]) {
-        "mp3"
-    } else {
-        "wav"
-    };
-    let mut body = serde_json::json!({
-        "model": model,
-        "messages": [{
-            "role": "user",
-            "content": [
-                { "type": "text", "text": chat_transcription_prompt(options) },
-                { "type": "input_audio", "input_audio": {
-                    "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
-                    "format": format,
-                }},
-            ],
-        }],
-    });
-    if let Some(t) = options.temperature {
-        body["temperature"] = serde_json::json!(t);
-    }
-
-    let mut response = ureq::post(url)
-        .header("Authorization", &format!("Bearer {api_key}"))
-        .header("Content-Type", "application/json")
-        .config()
-        .http_status_as_error(false)
-        .build()
-        .send(body.to_string().as_bytes())
-        .map_err(|e| anyhow::anyhow!("transcription request to {url} failed: {e}"))?;
-    let status = response.status();
-    use std::io::Read;
-    let mut resp_str = String::new();
-    response
-        .body_mut()
-        .as_reader()
-        .read_to_string(&mut resp_str)
-        .context("failed reading transcription response body")?;
-    if !status.is_success() {
-        anyhow::bail!(
-            "transcription API returned HTTP {status}: {}",
-            resp_str.chars().take(500).collect::<String>()
-        );
-    }
-    parse_chat_transcript(&resp_str)
-}
-
-fn parse_chat_transcript(resp: &str) -> Result<String> {
-    let v: serde_json::Value = serde_json::from_str(resp)
-        .with_context(|| format!("failed parsing transcription response: {resp}"))?;
-    let text = v["choices"][0]["message"]["content"]
-        .as_str()
-        .context("transcription response has no choices[0].message.content")?;
-    Ok(text.trim().to_string())
-}
-
-/// Find a local whisper executable if available.
-fn find_local_whisper_command() -> Option<String> {
-    if let Ok(cmd) = std::env::var("WHISPER_CMD") {
-        if !cmd.trim().is_empty() {
-            return Some(cmd);
-        }
-    }
-
-    // Not "main": whisper.cpp's old binary name matches unrelated programs on PATH.
-    let candidates = ["whisper-cli", "whisper", "whisper-cpp"];
-    for name in candidates {
-        #[cfg(windows)]
-        let binary_name = format!("{name}.exe");
-        #[cfg(not(windows))]
-        let binary_name = name.to_string();
-
-        if let Ok(path) = which(&binary_name) {
-            return Some(path.to_string_lossy().to_string());
-        }
-    }
-    None
-}
-
-/// Simple PATH search for an executable name.
-fn which(name: &str) -> Result<PathBuf> {
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let full = dir.join(name);
-            if full.is_file() {
-                return Ok(full);
+        for piece in tx {
+            for word in piece {
+                if word.text.is_empty() {
+                    continue;
+                }
+                if !text.is_empty()
+                    && !word.join
+                    && !text.ends_with('\n')
+                    && !word.text.starts_with('\n')
+                {
+                    text.push(' ');
+                }
+                text.push_str(&word.text);
             }
         }
-    }
-    anyhow::bail!("executable '{name}' not found in PATH")
-}
 
-/// Call OpenAI-compatible Whisper API.
-fn call_whisper_api(
-    url: &str,
-    api_key: &str,
-    model: &str,
-    audio_path: &Path,
-    options: &TranscriptionOptions,
-) -> Result<String> {
-    let file_bytes = std::fs::read(audio_path)
-        .with_context(|| format!("failed to read audio file {}", audio_path.display()))?;
-
-    let filename = audio_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("audio.ogg");
-
-    let mime = crate::download::extension_for_mime(
-        audio_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or(""),
-    )
-    .map(|ext| format!("audio/{ext}"))
-    .unwrap_or_else(|| "audio/ogg".to_string());
-
-    let boundary = format!("----WhatsrustBoundary{:x}", rand::random::<u64>());
-    let mut body = Vec::new();
-
-    // Field: model
-    add_multipart_field(&mut body, &boundary, "model", model);
-
-    // Field: language
-    if let Some(ref lang) = options.language {
-        add_multipart_field(&mut body, &boundary, "language", lang);
+        Ok((text.trim().to_string(), Some(resolved_lang)))
     }
 
-    // Field: prompt
-    if let Some(ref prompt) = options.prompt {
-        add_multipart_field(&mut body, &boundary, "prompt", prompt);
-    }
-
-    // Field: temperature
-    if let Some(temp) = options.temperature {
-        add_multipart_field(&mut body, &boundary, "temperature", &temp.to_string());
-    }
-
-    // Field: file
-    add_multipart_file(&mut body, &boundary, "file", filename, &mime, &file_bytes);
-
-    // End multipart
-    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-
-    let mut response = ureq::post(url)
-        .header("Authorization", &format!("Bearer {api_key}"))
-        .header(
-            "Content-Type",
-            &format!("multipart/form-data; boundary={boundary}"),
-        )
-        .send(&body)
-        .map_err(|e| anyhow::anyhow!("Whisper API request failed to {url}: {e}"))?;
-
-    use std::io::Read;
-    let mut resp_str = String::new();
-    response
-        .body_mut()
-        .as_reader()
-        .read_to_string(&mut resp_str)
-        .context("failed reading Whisper API response body")?;
-
-    #[derive(Deserialize)]
-    struct WhisperResponse {
-        text: Option<String>,
-        error: Option<serde_json::Value>,
-    }
-
-    let parsed: WhisperResponse = serde_json::from_str(&resp_str)
-        .with_context(|| format!("failed parsing Whisper API response: {resp_str}"))?;
-
-    if let Some(err) = parsed.error {
-        anyhow::bail!("Whisper API returned error: {err}");
-    }
-
-    parsed
-        .text
-        .context("Whisper API response missing 'text' field")
-}
-
-fn add_multipart_field(body: &mut Vec<u8>, boundary: &str, name: &str, value: &str) {
-    body.extend_from_slice(
-        format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
-        )
-        .as_bytes(),
-    );
-}
-
-fn add_multipart_file(
-    body: &mut Vec<u8>,
-    boundary: &str,
-    name: &str,
-    filename: &str,
-    mime: &str,
-    data: &[u8],
-) {
-    body.extend_from_slice(
-        format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
-        ).as_bytes(),
-    );
-    body.extend_from_slice(data);
-    body.extend_from_slice(b"\r\n");
-}
-
-/// Call local whisper CLI binary.
-async fn call_local_whisper(
-    whisper_cmd: &str,
-    audio_path: &Path,
-    options: &TranscriptionOptions,
-) -> Result<String> {
-    // If input is OGG/Opus and ffmpeg is installed, convert to 16kHz WAV for whisper.cpp compatibility
-    let wav_path = maybe_convert_to_wav(audio_path).await?;
-    let target_audio = wav_path.as_deref().unwrap_or(audio_path);
-
-    let mut cmd = tokio::process::Command::new(whisper_cmd);
-    // whisper.cpp: no timestamps in the output.
-    if !whisper_cmd.to_ascii_lowercase().ends_with("whisper")
-        && !whisper_cmd.to_ascii_lowercase().ends_with("whisper.exe")
-    {
-        cmd.arg("-nt");
-    }
-    cmd.arg(target_audio);
-
-    if let Some(ref model) = options.model {
-        cmd.arg("-m").arg(model);
-    }
-    if let Some(ref lang) = options.language {
-        cmd.arg("-l").arg(lang);
-    }
-
-    let output = cmd
-        .output()
-        .await
-        .with_context(|| format!("failed to execute whisper command '{whisper_cmd}'"))?;
-
-    // Clean up temporary WAV file if created
-    if let Some(ref temp) = wav_path {
-        let _ = tokio::fs::remove_file(temp).await;
-    }
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!(
-            "whisper command failed (status: {}): {stderr}",
-            output.status
-        );
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(clean_transcript(&stdout))
-}
-
-/// Convert audio to 16kHz mono WAV using ffmpeg if available and needed.
-async fn maybe_convert_to_wav(audio_path: &Path) -> Result<Option<PathBuf>> {
-    let ext = audio_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    if ext == "wav" {
-        return Ok(None);
-    }
-
-    if which("ffmpeg").is_err() && which("ffmpeg.exe").is_err() {
-        return Ok(None);
-    }
-
-    let temp_wav = audio_path.with_extension(format!("temp_{}.wav", rand::random::<u32>()));
-    let status = tokio::process::Command::new("ffmpeg")
-        .arg("-y")
-        .arg("-i")
-        .arg(audio_path)
-        .arg("-ar")
-        .arg("16000")
-        .arg("-ac")
-        .arg("1")
-        .arg("-c:a")
-        .arg("pcm_s16le")
-        .arg(&temp_wav)
-        .output()
-        .await;
-
-    match status {
-        Ok(out) if out.status.success() => Ok(Some(temp_wav)),
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            warn!(error = %stderr, "ffmpeg audio conversion failed, falling back to original");
-            Ok(None)
-        }
-        Err(e) => {
-            warn!(error = %e, "ffmpeg failed to execute, falling back to original");
-            Ok(None)
+    pub fn normalize_language(l: &str) -> String {
+        match l.trim().to_ascii_lowercase().as_str() {
+            "pt-br" | "pt-pt" | "pt_br" | "pt_pt" | "portuguese" => "pt".into(),
+            "en-us" | "en-gb" | "en_us" | "en_gb" | "english" => "en".into(),
+            "es-es" | "es-419" | "es-mx" | "spanish" => "es".into(),
+            "it-it" | "italian" => "it".into(),
+            other => other.into(),
         }
     }
 }
@@ -1071,37 +838,22 @@ mod tests {
     }
 
     #[test]
-    fn test_clean_transcript_drops_silence_markers() {
-        assert_eq!(clean_transcript("  Oi,   tudo bem?\n "), "Oi, tudo bem?");
-        assert_eq!(clean_transcript(" [Música] "), "");
-        assert_eq!(clean_transcript("Obrigado por assistir!"), "");
-        assert_eq!(
-            clean_transcript("[Música] vou ver as datas"),
-            "vou ver as datas"
-        );
+    fn test_normalize_language() {
+        assert_eq!(engine::normalize_language("pt-BR"), "pt");
+        assert_eq!(engine::normalize_language("Portuguese"), "pt");
+        assert_eq!(engine::normalize_language("en-US"), "en");
+        assert_eq!(engine::normalize_language("es"), "es");
+        assert_eq!(engine::normalize_language("it-IT"), "it");
     }
 
     #[test]
-    fn test_chat_backend_detection_and_parsing() {
-        assert!(is_chat_url(
-            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-        ));
-        assert!(is_chat_url("http://x/v1/chat/completions/"));
-        assert!(!is_chat_url(
-            "https://api.openai.com/v1/audio/transcriptions"
-        ));
-        let resp =
-            r#"{"choices":[{"message":{"role":"assistant","content":"  oi, tudo bem?\n"}}]}"#;
-        assert_eq!(parse_chat_transcript(resp).unwrap(), "oi, tudo bem?");
-        assert!(parse_chat_transcript(r#"{"error":{"message":"bad"}}"#).is_err());
-        let p = chat_transcription_prompt(&TranscriptionOptions {
-            language: Some("pt".into()),
-            ..Default::default()
-        });
-        assert!(p.contains("'pt'"));
+    fn test_job_id_format() {
+        let id = generate_job_id();
+        assert!(id.starts_with("tx_"));
+        assert!(id.len() > 10);
     }
 
-    /// Live check against the configured backend:
+    /// Live check against the configured tinyasr models:
     /// `TRANSCRIBE_TEST_FILE=path/to/audio.ogg cargo test -p whatsrust --lib live_transcription -- --ignored --nocapture`
     #[tokio::test]
     #[ignore]
@@ -1113,14 +865,10 @@ mod tests {
             .enqueue_and_wait(path, auto_options(), Duration::from_secs(120))
             .await
             .expect("transcription failed");
-        println!("transcript: {}", res.text);
+        println!(
+            "lang={:?} duration={:?}s transcript={}",
+            res.language, res.duration_secs, res.text
+        );
         assert!(!res.text.trim().is_empty());
-    }
-
-    #[test]
-    fn test_job_id_format() {
-        let id = generate_job_id();
-        assert!(id.starts_with("tx_"));
-        assert!(id.len() > 10);
     }
 }

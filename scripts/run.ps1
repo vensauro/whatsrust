@@ -3,8 +3,8 @@
     Build and run the whatsrust daemon and whatsrust-pilot together, in this window.
 
 .DESCRIPTION
-    - Loads .env, stops copies of both that are already running, builds both (the daemon with
-      local Whisper when WHISPER_MODEL_PATH is set).
+    - Loads .env, stops copies of both that are already running, builds both (the daemon has
+      local tinyasr built in).
     - Starts the daemon in this console (its REPL still reads what you type), waits for its
       API, then runs the pilot in the foreground.
     - Logs also go to logs\whatsrust.log.<date> and logs\pilot.log.<date>.
@@ -14,16 +14,16 @@
       that instance. Run one console per instance (one per WhatsApp number).
 
 .EXAMPLE
-    .\scripts\run.ps1
+    .\scripts\run.ps1                # build (release) and run
     .\scripts\run.ps1 -NoBuild
-    .\scripts\run.ps1 -Cuda          # local Whisper on the GPU
+    .\scripts\run.ps1 -DebugBuild    # unoptimized debug build
     .\scripts\run.ps1 -Instance comercial
 #>
 param(
     [string]$Instance,
     [switch]$NoBuild,
     [switch]$Release,
-    [switch]$Cuda,
+    [switch]$DebugBuild,
     [string]$Config = 'pilot.toml'
 )
 
@@ -37,17 +37,18 @@ Set-RunDefaults $instanceDir
 Stop-RepoProcess 'whatsrust-pilot' $true $instanceDir
 Stop-RepoProcess 'whatsrust' $true $instanceDir
 
+$useRelease = -not $DebugBuild
 if (-not $NoBuild) {
-    & cargo @(Get-DaemonBuildArgs $Release $Cuda)
+    & cargo @(Get-DaemonBuildArgs $useRelease)
     if ($LASTEXITCODE -ne 0) { Write-Host 'Daemon build failed.' -ForegroundColor Red; exit $LASTEXITCODE }
     Build-WebUi
     $pilotArgs = @('build', '-p', 'whatsrust-pilot')
-    if ($Release) { $pilotArgs += '--release' }
+    if ($useRelease) { $pilotArgs += '--release' }
     & cargo @pilotArgs
     if ($LASTEXITCODE -ne 0) { Write-Host 'Pilot build failed.' -ForegroundColor Red; exit $LASTEXITCODE }
 }
 
-$profileDir = if ($Release) { 'release' } else { 'debug' }
+$profileDir = if ($useRelease) { 'release' } else { 'debug' }
 $daemonExe = Get-RunExe 'whatsrust' $profileDir $instanceDir
 $pilotExe = Get-RunExe 'whatsrust-pilot' $profileDir $instanceDir
 Set-Location (Get-RunDir $instanceDir)

@@ -25,7 +25,7 @@ param(
     [string]$Instance,
     [switch]$NoBuild,   # on: use the copies already in <instance>\bin
     [switch]$Release,
-    [switch]$Cuda,
+    [switch]$DebugBuild,
     [switch]$Pause      # wait for Enter at the end (used by the Start menu entry)
 )
 
@@ -54,20 +54,21 @@ function Enable-Autostart {
     }
     $dir = Resolve-Instance $Instance
     Import-DotEnv $dir
+    $useRelease = -not $DebugBuild
     if (-not $NoBuild) {
         Push-Location $RepoRoot
         try {
-            & cargo @(Get-DaemonBuildArgs $Release $Cuda)
+            & cargo @(Get-DaemonBuildArgs $useRelease)
             if ($LASTEXITCODE -ne 0) { Write-Host 'Daemon build failed; nothing changed.' -ForegroundColor Red; exit 1 }
             $pilotArgs = @('build', '-p', 'whatsrust-pilot')
-            if ($Release) { $pilotArgs += '--release' }
+            if ($useRelease) { $pilotArgs += '--release' }
             & cargo @pilotArgs
             if ($LASTEXITCODE -ne 0) { Write-Host 'Pilot build failed; nothing changed.' -ForegroundColor Red; exit 1 }
         } finally { Pop-Location }
         # Holds the watcher off until the new copies are in place.
         Stop-RepoProcess 'whatsrust-pilot' $true $dir
         Stop-RepoProcess 'whatsrust' $true $dir
-        $profileDir = if ($Release) { 'release' } else { 'debug' }
+        $profileDir = if ($useRelease) { 'release' } else { 'debug' }
         Get-RunExe 'whatsrust' $profileDir $dir | Out-Null
         Get-RunExe 'whatsrust-pilot' $profileDir $dir | Out-Null
     }
