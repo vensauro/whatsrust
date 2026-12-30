@@ -19,6 +19,8 @@ param(
     [string]$Instance,
     [string]$Config = 'pilot.toml',
     [switch]$NoBuild,
+    [switch]$Release,
+    [switch]$DebugBuild,
     [switch]$Restart,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$PilotArgs
 )
@@ -32,13 +34,17 @@ Import-DotEnv $instanceDir
 Set-RunDefaults $instanceDir
 Stop-RepoProcess 'whatsrust-pilot' $Restart $instanceDir
 
+$useRelease = -not $DebugBuild
 if (-not $NoBuild) {
     Build-WebUi
-    & cargo build -p whatsrust-pilot
+    $pilotArgs = @('build', '-p', 'whatsrust-pilot')
+    if ($useRelease) { $pilotArgs += '--release' }
+    & cargo @pilotArgs
     if ($LASTEXITCODE -ne 0) { Write-Host 'Build failed.' -ForegroundColor Red; exit $LASTEXITCODE }
 }
 
-$pilotExe = Get-RunExe 'whatsrust-pilot' 'debug' $instanceDir
+$profileDir = if ($useRelease) { 'release' } else { 'debug' }
+$pilotExe = Get-RunExe 'whatsrust-pilot' $profileDir $instanceDir
 Set-Location (Get-RunDir $instanceDir)
 # [string[]]: an `if` returning a one-item array yields a bare string, and splatting a
 # string passes only its first character ("r" instead of "run").

@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use crate::agents::{self, Access, Invocation, CODEX_LAST_MESSAGE, PROMPT_FILE};
 use crate::assist::{display_name, sanitize, transcript};
-use crate::config::{Config, Project};
+use crate::config::{repo_name, Config, Project};
 use crate::db::{now_secs, Db, JobOutcome, JobRow};
 use crate::jobs::{clip, remove_job_checkout, requested_by_owner, safe_name, supervise};
 use crate::llm::extract_json_object;
@@ -52,6 +52,9 @@ struct Part {
     src: PathBuf,
     /// The job's worktree of it.
     tree: PathBuf,
+    /// The branch its pull request goes to, and its remote-tracking ref.
+    base: String,
+    base_ref: String,
     base_commit: String,
     /// `host/owner/name` of `origin`, when it is on GitHub.
     github: Option<String>,
@@ -71,7 +74,7 @@ impl Part {
 }
 
 /// git where the project lives: this machine, or inside its distro.
-fn git(wsl: bool, dir: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(wsl: bool, dir: &Path, args: &[&str]) -> Result<String> {
     if wsl {
         wsl::git(&linux(dir)?, args)
     } else {
@@ -96,8 +99,7 @@ fn repos(project: &Project) -> Vec<(String, PathBuf)> {
     if project.repos.is_empty() {
         return vec![(String::new(), project.workdir.clone())];
     }
-    let name = |r: &PathBuf| r.to_string_lossy().replace('\\', "/");
-    project.repos.iter().map(|r| (name(r), project.workdir.join(r))).collect()
+    project.repos.iter().map(|r| (repo_name(r), project.workdir.join(r))).collect()
 }
 
 /// Remove the job's worktrees and local branches. Pushed or not, the local branch is not
@@ -127,17 +129,17 @@ pub fn run(cfg: &Config, db: &mut Db, job: &JobRow) -> Result<(&'static str, Job
     }
     let limit = Duration::from_secs(cfg.jobs.fix_timeout_secs.min(agent.timeout_secs.max(60)));
     let started = Instant::now();
-    let base = project.pr.base.as_str();
-    let base_ref = format!("origin/{base}");
     let branch = branch_name(job.id, &job.question);
-    if branch == base || !branch.starts_with("pilot/") {
+    if !branch.starts_with("pilot/") || repos(project).iter().any(|(name, _)| project.pr.base_of(name) == branch) {
         bail!("refusing to work on branch {branch:?}");
     }
 
-    db.add_job_event(job.id, "info", &format!("fetching {base_ref}"))?;
-    for (_, src) in repos(project) {
+    for (name, src) in repos(project) {
+        let base = project.pr.base_of(&name);
+        let of = if name.is_empty() { name } else { format!(" of {name}") };
+        db.add_job_event(job.id, "info", &format!("fetching origin/{base}{of}"))?;
         git(project.wsl, &src, &["fetch", "--quiet", "origin", base])
-            .with_context(|| format!("fetching {base_ref}"))?;
+            .with_context(|| format!("fetching origin/{base}{of}"))?;
     }
 
     let name = format!("{}-fix-{}", safe_name(&project.id), job.id);
@@ -158,12 +160,12 @@ pub fn run(cfg: &Config, db: &mut Db, job: &JobRow) -> Result<(&'static str, Job
     db.set_job_branch(job.id, &branch)?;
     // Leftovers of an earlier attempt.
     cleanup(project, &worktree, Some(&branch));
-    let result = checkout(project, &worktree, &branch, &base_ref).and_then(|parts| {
+    let result = checkout(project, &worktree, &branch).and_then(|parts| {
         for p in &parts {
-            let text = format!("{}branch {branch} from {base_ref} at {}", p.label(), p.base_commit);
+            let text = format!("{}branch {branch} from {} at {}", p.label(), p.base_ref, p.base_commit);
             db.add_job_event(job.id, "info", &text)?;
         }
-        let ctx = Ctx { cfg, job, project, base, base_ref: &base_ref, branch: &branch, parts: &parts };
+        let ctx = Ctx { cfg, job, project, branch: &branch, parts: &parts };
         ctx.work(db, agent, &worktree, started, limit)
     });
     cleanup(project, &worktree, Some(&branch));
@@ -173,22 +175,24 @@ pub fn run(cfg: &Config, db: &mut Db, job: &JobRow) -> Result<(&'static str, Job
     })
 }
 
-/// Worktrees on a new `branch` made from `start`, one per repository, with the project's
-/// `link` entries.
-fn checkout(project: &Project, worktree: &Path, branch: &str, start: &str) -> Result<Vec<Part>> {
+/// Worktrees on a new `branch`, one per repository, each from its base branch, with the
+/// project's `link` entries.
+fn checkout(project: &Project, worktree: &Path, branch: &str) -> Result<Vec<Part>> {
     let wsl = project.wsl;
     let mut parts = Vec::new();
     for (name, src) in repos(project) {
         let tree = if name.is_empty() { worktree.to_path_buf() } else { worktree.join(&name) };
+        let base = project.pr.base_of(&name).to_string();
+        let base_ref = format!("origin/{base}");
         // git makes the folders above it. --no-track: the branch must not get the base as its
         // upstream (a bare `git push` would then target the base).
-        git(wsl, &src, &["worktree", "add", "--no-track", "-b", branch, &native(wsl, &tree)?, start])
+        git(wsl, &src, &["worktree", "add", "--no-track", "-b", branch, &native(wsl, &tree)?, &base_ref])
             .with_context(|| format!("creating the job's worktree of {}", src.display()))?;
-        let base_commit = git(wsl, &src, &["rev-parse", "--short", start])?;
+        let base_commit = git(wsl, &src, &["rev-parse", "--short", &base_ref])?;
         // The PR goes to the repository the branch is pushed to. Without --repo, gh picks the
         // parent repository of a fork.
         let github = github_repo(&git(wsl, &src, &["remote", "get-url", "origin"]).unwrap_or_default());
-        parts.push(Part { name, src, tree, base_commit, github, linked: Vec::new() });
+        parts.push(Part { name, src, tree, base, base_ref, base_commit, github, linked: Vec::new() });
     }
     for l in project.link.iter().filter(|_| wsl) {
         // Skipped when the owner's copy has no such path or the repository has its own. Folders
@@ -214,8 +218,6 @@ struct Ctx<'a> {
     cfg: &'a Config,
     job: &'a JobRow,
     project: &'a Project,
-    base: &'a str,
-    base_ref: &'a str,
     branch: &'a str,
     parts: &'a [Part],
 }
@@ -251,7 +253,8 @@ impl Ctx<'_> {
             return Ok((status, JobOutcome { error: Some(why), ..Default::default() }));
         }
         if let Some(e) = run.error {
-            return Ok(("failed", JobOutcome { error: Some(e), ..Default::default() }));
+            let out_of_credits = agents::out_of_credits(&e);
+            return Ok(("failed", JobOutcome { error: Some(e), out_of_credits, ..Default::default() }));
         }
         // The pilot's own files are not part of the change.
         let remove_own_files = || {
@@ -273,7 +276,7 @@ impl Ctx<'_> {
             let mut status = vec!["status", "--porcelain", "--", "."];
             status.extend(not_linked.iter().map(String::as_str));
             let dirty = !self.git(p, &status)?.is_empty();
-            let range = format!("{}..HEAD", self.base_ref);
+            let range = format!("{}..HEAD", p.base_ref);
             let ahead: u32 = self.git(p, &["rev-list", "--count", &range])?.parse().unwrap_or(0);
             if dirty || ahead > 0 {
                 changed.push((p, dirty));
@@ -305,7 +308,7 @@ impl Ctx<'_> {
             if *dirty {
                 self.commit(p, &answer, worktree)?;
             }
-            let range = format!("{}..HEAD", self.base_ref);
+            let range = format!("{}..HEAD", p.base_ref);
             // Also when the agent committed by itself: the owner's files never leave.
             let files = self.git(p, &["-c", "core.quotePath=false", "diff", "--name-only", &range])?;
             let owners = |f: &str| p.linked.iter().any(|l| f == l || f.starts_with(&format!("{l}/")));
@@ -374,7 +377,7 @@ impl Ctx<'_> {
     fn open_pr(&self, p: &Part, worktree: &Path, title: &str, body: &str, draft: bool) -> Result<String> {
         let repo = p.github.as_deref().context("origin is not a GitHub repository")?;
         self.with_file(worktree, "pr.md", body, |file| {
-            let mut args = vec!["pr", "create", "--repo", repo, "--base", self.base, "--head", self.branch];
+            let mut args = vec!["pr", "create", "--repo", repo, "--base", p.base.as_str(), "--head", self.branch];
             args.extend(["--title", title, "--body-file", file]);
             if draft {
                 args.push("--draft");
@@ -448,7 +451,7 @@ fn build_prompt(cfg: &Config, db: &Db, c: &Ctx<'_>, test_command: Option<&str>) 
         Some(t) => format!("You may run `{t}` to check your work."),
         None => "Do not run build or test commands that need the network.".to_string(),
     };
-    let at = |p: &Part| format!("{} at commit {}", c.base_ref, p.base_commit);
+    let at = |p: &Part| format!("{} at commit {}", p.base_ref, p.base_commit);
     let mut place = match c.parts {
         [only] if only.name.is_empty() => {
             format!(
@@ -568,7 +571,7 @@ fn pr_body(
          🤖 Generated by whatsrust-pilot\n",
         stat.trim(),
         job.agent_id,
-        c.base_ref,
+        part.base_ref,
         part.base_commit
     ));
     b

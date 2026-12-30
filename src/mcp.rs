@@ -264,17 +264,17 @@ fn tool_definitions() -> Vec<Value> {
                 "output_path":{"type":"string","description":"Optional local output file or directory path (defaults to downloads/)"},
                 "include_base64":{"type":"boolean","description":"Whether to include base64 file data in the response (default false)"}
             }})),
-        tool_def("whatsrust_transcribe", "Transcribe audio using Whisper via a strictly sequential single-worker queue (one per time)",
+        tool_def("whatsrust_transcribe", "Transcribe audio locally using tinyasr via a strictly sequential single-worker queue (one at a time)",
             json!({"type":"object","properties":{
                 "message_id":{"type":"string","description":"WhatsApp message ID containing an audio/voice note to transcribe"},
                 "path":{"type":"string","description":"Local path to an audio file (.ogg, .mp3, .wav, .m4a)"},
                 "url":{"type":"string","description":"URL of an audio file to download and transcribe"},
-                "language":{"type":"string","description":"Optional language code (e.g. 'en', 'pt', 'es')"},
-                "prompt":{"type":"string","description":"Optional prompt to guide vocabulary or formatting"},
-                "model":{"type":"string","description":"Model name (e.g. 'whisper-1' for API, or model path for local CLI)"},
+                "language":{"type":"string","description":"Optional language code (e.g. 'en', 'pt', 'es', 'it'); auto-detected with tinylid if omitted"},
+                "prompt":{"type":"string","description":"Optional context/vocabulary words to bias beam search"},
+                "model":{"type":"string","description":"Optional .tzf model path or filename inside TINYASR_MODEL_DIR"},
                 "async":{"type":"boolean","description":"If true, returns immediately with job ID without waiting for completion (default false)"}
             }})),
-        tool_def("whatsrust_transcribe_status", "Check the status of a Whisper transcription job or queue overview",
+        tool_def("whatsrust_transcribe_status", "Check the status of a transcription job or queue overview",
             json!({"type":"object","properties":{
                 "job_id":{"type":"string","description":"Transcription job ID to check status for (optional; if omitted, returns queue overview)"}
             }})),

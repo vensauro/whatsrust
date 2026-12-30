@@ -75,6 +75,17 @@ impl DaemonClient {
         self.post_json_wait(path, body, Duration::from_secs(60))
     }
 
+    /// Download a still image as a supported MIME type and encoded payload.
+    pub fn download_image(&self, message_id: &str) -> Result<(String, String)> {
+        let response = self.post_json("/api/download", &serde_json::json!({"message_id": message_id, "include_base64": true}))?;
+        let mime = response.get("mime_type").and_then(serde_json::Value::as_str).unwrap_or("");
+        if !matches!(mime, "image/jpeg" | "image/png" | "image/webp") {
+            bail!("unsupported image format");
+        }
+        let data = response.get("base64_data").and_then(serde_json::Value::as_str).context("image data unavailable or too large")?;
+        Ok((mime.to_string(), data.to_string()))
+    }
+
     pub fn post_json_wait(&self, path: &str, body: &serde_json::Value, wait: Duration) -> Result<serde_json::Value> {
         let body = body.to_string();
         let mut stream = self.connect(wait)?;

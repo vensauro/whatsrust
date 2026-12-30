@@ -153,20 +153,18 @@ pub fn morning(db: &Db, cfg: &Config) -> Result<Option<String>> {
     let now = local_now(db)?;
     let today = format_ts(now)[..10].to_string();
     let mut parts: Vec<String> = Vec::new();
-    let mut section = |title: &str, lines: Vec<String>| {
-        if !lines.is_empty() {
-            let more = lines.len().saturating_sub(MAX_LINES);
-            let mut s = format!("*{title}*\n{}", lines[..lines.len().min(MAX_LINES)].join("\n"));
-            if more > 0 {
-                s.push_str(&format!("\n…and {more} more"));
-            }
-            parts.push(s);
+    let section = |title: &str, lines: Vec<String>| {
+        let more = lines.len().saturating_sub(MAX_LINES);
+        let mut s = format!("*{title}*\n{}", lines[..lines.len().min(MAX_LINES)].join("\n"));
+        if more > 0 {
+            s.push_str(&format!("\n…and {more} more"));
         }
+        (!lines.is_empty()).then_some(s)
     };
 
     let reminders = db.reminders()?;
     let of_today = reminders.iter().filter(|r| r.at.starts_with(&today));
-    section("Reminders today", of_today.map(|r| format!("• {} {}", &r.at[11..], r.text)).collect());
+    parts.extend(section("Reminders today", of_today.map(|r| format!("• {} {}", &r.at[11..], r.text)).collect()));
 
     let soon = format_ts(now + SOON_SECS)[..10].to_string();
     let open = db.requests(None, i64::MAX)?;
@@ -175,14 +173,14 @@ pub fn morning(db: &Db, cfg: &Config) -> Result<Option<String>> {
     for r in &near {
         lines.push(format!("• *{}*: {}", chat_name(db, &r.chat_jid)?, requests::line(r, &today)));
     }
-    section("Requests due", lines);
+    parts.extend(section("Requests due", lines));
 
     let mut lines = Vec::new();
     for (c, s) in digest_items(db, cfg, None, now_secs() - WAITING_SECS)?.iter().filter(|(c, _)| needs_attention(c)) {
         let what = s.as_ref().map(|s| what_waits(&s.open_items, &s.text)).unwrap_or_default();
         lines.push(format!("• *{}*: {}", display_name(c), clip(&what, 160)));
     }
-    section("Waiting for your answer", lines);
+    parts.extend(section("Waiting for your answer", lines));
 
     let mut lines = Vec::new();
     for d in db.offered_drafts()?.iter().rev() {
@@ -190,10 +188,20 @@ pub fn morning(db: &Db, cfg: &Config) -> Result<Option<String>> {
         let file = d.file_path.as_deref().map(|p| format!(" 📎 {}", requests::file_name(p))).unwrap_or_default();
         lines.push(format!("• *ok {}* — {}: {}{file}", d.id, display_name(&c), clip(&one_line(&d.text), 80)));
     }
-    section("Drafts waiting for your ok", lines);
+    parts.extend(section("Drafts waiting for your ok", lines));
+
+    // On a quiet day the open requests are the summary; else only how many there are.
+    let quiet = parts.is_empty();
+    if quiet {
+        let mut lines = Vec::new();
+        for r in &far {
+            lines.push(format!("• *{}*: {}", chat_name(db, &r.chat_jid)?, requests::line(r, &today)));
+        }
+        parts.extend(section("Open requests", lines));
+    }
 
     let mut tail = Vec::new();
-    if !far.is_empty() {
+    if !far.is_empty() && !quiet {
         tail.push(format!("{} more open request(s): /requests", far.len()));
     }
     let missed = missed_chats(db, cfg, now_secs())?.len();
@@ -203,11 +211,11 @@ pub fn morning(db: &Db, cfg: &Config) -> Result<Option<String>> {
             cfg.pilot.bind
         ));
     }
-    if parts.is_empty() && missed == 0 {
-        return Ok(None);
-    }
     if !tail.is_empty() {
         parts.push(tail.join("\n"));
+    }
+    if parts.is_empty() {
+        return Ok(None);
     }
     Ok(Some(format!("☀️ Good morning! {}, {today}\n\n{}", weekday(now), parts.join("\n\n"))))
 }
@@ -506,6 +514,15 @@ mod tests {
         ] {
             assert!(text.contains(part), "{part:?} in {text}");
         }
+        // A request without a date is enough for a summary.
+        let (mut quiet, cfg2) = setup();
+        for jid in [ANA, BIA] {
+            quiet.finish_triage(jid, Some("none"), now_secs()).unwrap();
+        }
+        assert_eq!(morning(&quiet, &cfg2).unwrap(), None);
+        requests::add(&mut quiet, BIA, "Site", None, "ui").unwrap();
+        let text = morning(&quiet, &cfg2).unwrap().unwrap();
+        assert!(text.ends_with("*Open requests*\n• *Bia*: #1 Site (to do)"), "{text}");
         // Chats with AI off are left out; with nothing left there is no message.
         db.set_ai_off(ANA, true).unwrap();
         assert!(!morning(&db, &cfg).unwrap().unwrap().contains("Ana"));

@@ -148,6 +148,14 @@ agent = "claude"
 pr = { enabled = true, base = "main", test_command = "npm test" }   # only for /pr
 ```
 
+**When an agent runs out of credits.** `fallback = "claude"` on an agent gives its `/ask` and `/pr` jobs to another one
+when its credits or plan limit end. The other agent gets no more permissions than the first had. Jobs that work in the
+real system or in your folders (approved plans, `/do`) are never handed over, since the first agent may have changed
+something. For a WSL project the other CLI must be installed and logged in there too. Only in `pilot.toml`.
+
+**Pictures.** claude, codex and agy also get the last pictures (4 at most) of the chat a question is about: always in trusted
+chats, and in any other chat or group with AI on when you are the one asking.
+
 `/pr` also needs `git` with push access to `origin` and the GitHub CLI (`gh auth login`).
 
 ## Talking to it
@@ -319,7 +327,8 @@ projects = ["trilhai", "iflowlab"]
 
 A project can span several repositories: set `workdir` to their parent folder and list them
 in `repos = ["backend", "frontend"]`. Each job then gets a folder with one worktree per repo.
-`/pr` opens one pull request for each repo that changed; `pr.base` is the same for all, and
+`/pr` opens one pull request for each repo that changed. `pr.base` is for all of them;
+`bases = { backend = "production" }` inside `pr` sets another one for a single repo (only in `pilot.toml`).
 `pr.test_command` runs in the parent folder (`cd backend && npm test`).
 
 ### Projects in WSL
@@ -381,7 +390,10 @@ agent.
 ## How jobs run
 
 - `/ask` and `/pr` jobs run in a throwaway `git worktree` under `jobs.worktree_dir`, never in your
-  checkout; `/do` works right in the folder. `/ask` worktrees are detached at `HEAD`; the agent has read-only access.
+  checkout; `/do` works right in the folder. The agent of an `/ask` has read-only access.
+- `/ask` reads the newest code: the pilot fetches, then takes the project's base branch, the default branch or the
+  upstream of your current branch, the first that has every commit of your checkout. If none has, it uses your last
+  commit and tells the agent how many newer commits are missing. Your checkout never changes.
 - `/pr` creates `pilot/<job>-<slug>` from `origin/<base>`, lets the agent edit it with
   access to the files and to `test_command` only, runs `test_command`, commits, pushes the
   branch and runs `gh pr create`. If the tests fail the PR is a draft. The pilot never

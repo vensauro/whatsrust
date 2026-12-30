@@ -284,6 +284,14 @@ pub fn fatal_stderr(kind: &str, line: &str) -> Option<String> {
     })
 }
 
+/// Whether an agent's error means that its credits or plan limit ran out: another agent can still do the job.
+pub fn out_of_credits(error: &str) -> bool {
+    let e = error.to_lowercase();
+    ["out of credits", "credit balance", "usage limit", "session limit", "weekly limit", "hit your limit", "quota"]
+        .iter()
+        .any(|m| e.contains(m))
+}
+
 /// Interpret one stdout line of an agent of `kind`.
 pub fn parse_line(kind: &str, line: &str) -> Vec<Progress> {
     let line = line.trim();
@@ -492,6 +500,7 @@ mod tests {
             timeout_secs: 600,
             api_key_env: None,
             permissions: None,
+            fallback: None,
             full_access: false,
         }
     }

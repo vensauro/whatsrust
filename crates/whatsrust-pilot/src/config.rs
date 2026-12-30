@@ -4,7 +4,7 @@
 //! from phase 4, hence the dead-code allowance.
 #![allow(dead_code)]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -343,6 +343,9 @@ pub struct PrSettings {
     pub enabled: bool,
     #[serde(default = "default_base_branch")]
     pub base: String,
+    /// Base branch of single `repos` that do not use `base`: `{ backend = "production" }`.
+    #[serde(default)]
+    pub bases: BTreeMap<String, String>,
     /// Optional test command run in the worktree before opening a PR.
     #[serde(default)]
     pub test_command: Option<String>,
@@ -350,7 +353,14 @@ pub struct PrSettings {
 
 impl Default for PrSettings {
     fn default() -> Self {
-        Self { enabled: false, base: default_base_branch(), test_command: None }
+        Self { enabled: false, base: default_base_branch(), bases: BTreeMap::new(), test_command: None }
+    }
+}
+
+impl PrSettings {
+    /// The base branch of a repository of the project: one of its `repos`, or "" for the project itself.
+    pub fn base_of(&self, repo: &str) -> &str {
+        self.bases.get(repo).unwrap_or(&self.base)
     }
 }
 
@@ -397,6 +407,10 @@ pub struct Agent {
     /// [`Agent::permissions`] for the value in force.
     #[serde(default)]
     pub permissions: Option<Permissions>,
+    /// Agent that does the job over when this one is out of credits or over its plan's limit. Only for jobs
+    /// that change nothing outside their own checkout (`/ask` and `/pr`).
+    #[serde(default)]
+    pub fallback: Option<String>,
     /// Older way to write `permissions = "full"`; ignored when `permissions` is set.
     #[serde(default)]
     pub full_access: bool,
@@ -438,6 +452,9 @@ pub struct Trusted {
     /// Tell the owner in their own chat when an answer is ready (default true).
     #[serde(default = "default_true")]
     pub notify: bool,
+    /// Keep agent results in Jobs as read-only investigations and describe incoming images locally.
+    #[serde(default)]
+    pub investigate: bool,
 }
 
 /// Agent jobs (`/ask`, `/pr`, `/do`): where their throwaway git worktrees live and how many run at once.
@@ -634,6 +651,18 @@ fn default_automation() -> u8 {
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
+/// How one of a project's `repos` is written in `pr.bases` and in messages.
+pub fn repo_name(repo: &Path) -> String {
+    repo.to_string_lossy().replace('\\', "/")
+}
+
+fn valid_branch(b: &str) -> bool {
+    !b.is_empty()
+        && !b.starts_with(['-', '/'])
+        && !b.contains("..")
+        && b.chars().all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c))
+}
+
 fn default_base_branch() -> String {
     "main".into()
 }
@@ -798,6 +827,12 @@ impl Config {
             }
         }
 
+        for a in &self.agents {
+            if let Some(f) = a.fallback.as_deref().filter(|f| *f == a.id || !agent_ids.contains(f)) {
+                errors.push(format!("agents {:?}: fallback {f:?} must be another agent in [[agents]]", a.id));
+            }
+        }
+
         let mut folder_ids = HashSet::new();
         for f in &self.folders {
             if !valid_id(&f.id) {
@@ -833,12 +868,16 @@ impl Config {
             if p.pr.enabled && p.agent.is_none() {
                 errors.push(format!("projects {:?}: pr.enabled needs an agent", p.id));
             }
-            let base_ok = !p.pr.base.is_empty()
-                && !p.pr.base.starts_with(['-', '/'])
-                && !p.pr.base.contains("..")
-                && p.pr.base.chars().all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c));
-            if !base_ok {
+            if !valid_branch(&p.pr.base) {
                 errors.push(format!("projects {:?}: pr.base {:?} is not a valid branch name", p.id, p.pr.base));
+            }
+            for (repo, base) in &p.pr.bases {
+                if !p.repos.iter().any(|r| repo_name(r) == *repo) {
+                    errors.push(format!("projects {:?}: pr.bases: {repo:?} is not one of its repos", p.id));
+                }
+                if !valid_branch(base) {
+                    errors.push(format!("projects {:?}: pr.bases: {base:?} is not a valid branch name", p.id));
+                }
             }
             if p.pr.test_command.as_deref().is_some_and(|c| c.trim().is_empty()) {
                 errors.push(format!("projects {:?}: pr.test_command is empty", p.id));

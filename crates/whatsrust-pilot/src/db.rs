@@ -457,7 +457,7 @@ impl Db {
         let changed = self.conn.execute(
             "UPDATE messages SET transcript = ?2, transcribed_at = ?3
              WHERE message_id = ?1 AND transcript IS NOT ?2
-               AND NOT (kind = 'video' AND transcript IS NOT NULL)", // keep the description
+               AND NOT (kind IN ('image', 'video') AND transcript IS NOT NULL)", // keep the description
             params![message_id, transcript, now_secs()],
         )? > 0;
         if !changed {
@@ -494,6 +494,19 @@ impl Db {
         self.conn
             .execute("UPDATE messages SET video_tries = video_tries + 1 WHERE message_id = ?1", params![message_id])?;
         Ok(())
+    }
+
+    /// A pending image from an investigation contact. The daemon can retrieve older attachments.
+    pub fn next_investigation_image(&self, jid: &str, since_ts: i64, max_tries: i64) -> Result<Option<Message>> {
+        Ok(self.conn.query_row(
+            "SELECT message_id, chat_jid, sender_jid, sender_name, from_me, kind, text, media_path, timestamp, transcript
+             FROM messages WHERE chat_jid = ?1 AND kind = 'image' AND from_me = 0 AND revoked = 0
+               AND transcript IS NULL AND timestamp > ?2 AND video_tries < ?3
+               AND chat_jid IN (SELECT chat_jid FROM chats WHERE ai_off = 0 AND is_group = 0)
+             ORDER BY video_tries, timestamp DESC LIMIT 1",
+            params![jid, since_ts, max_tries],
+            message_row,
+        ).optional()?)
     }
 
     /// Whether a transcript arrived after `since` (wall clock) for a message of the chat at or
@@ -1036,6 +1049,12 @@ impl Db {
             .conn
             .query_row(&format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = ?1"), params![id], job_row)
             .optional()?)
+    }
+
+    /// Give a running job to another agent, which starts its own session.
+    pub fn hand_job_over(&mut self, id: i64, agent_id: &str) -> Result<()> {
+        self.conn.execute("UPDATE jobs SET agent_id = ?2, session_id = NULL WHERE id = ?1", params![id, agent_id])?;
+        Ok(())
     }
 
     /// Newest jobs first; only those about `chat_jid` when given.
@@ -2079,6 +2098,8 @@ pub struct JobOutcome {
     pub question: Option<String>,
     /// For the person who asked, once it is done: becomes a draft. Not stored here.
     pub message: Option<String>,
+    /// The agent stopped because its credits or plan limit ran out. Not stored here.
+    pub out_of_credits: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
