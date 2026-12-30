@@ -196,13 +196,18 @@ fn apply_project(t: &mut Table, v: &Map<String, Value>) -> Result<()> {
         let enabled = pr.get("enabled").and_then(Value::as_bool).unwrap_or(false);
         let base = pr.get("base").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
         let test = pr.get("test_command").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-        if !enabled && base.is_none_or(|b| b == "main") && test.is_none() {
+        // Set only in the file: a save from the page must not lose it.
+        let bases = t.get("pr").and_then(|p| p.get("bases")).and_then(|b| b.clone().into_value().ok());
+        if !enabled && base.is_none_or(|b| b == "main") && test.is_none() && bases.is_none() {
             t.remove("pr");
         } else {
             let mut it = InlineTable::new();
             it.insert("enabled", enabled.into());
             if let Some(b) = base {
                 it.insert("base", b.into());
+            }
+            if let Some(b) = bases {
+                it.insert("bases", b);
             }
             if let Some(c) = test {
                 it.insert("test_command", c.into());
@@ -424,6 +429,25 @@ automation = 1        # summaries only
         assert!(std::fs::read_to_string(&path)
             .unwrap()
             .contains("pr = { enabled = true, test_command = \"cargo test\" }"));
+
+        // What only the file can set survives a save from the page.
+        let lab = path.with_file_name("lab");
+        std::fs::create_dir_all(lab.join("api/.git")).unwrap();
+        let mut raw = std::fs::read_to_string(&path).unwrap();
+        raw.push_str(&format!(
+            "\n[[projects]]\nid = \"lab\"\nname = \"Lab\"\nworkdir = '{}'\nrepos = [\"api\"]\nagent = \"codex\"\n\
+             pr = {{ enabled = true, bases = {{ api = \"production\" }} }}\n",
+            lab.display()
+        ));
+        std::fs::write(&path, raw).unwrap();
+        let h = ConfigHandle::load(&path).unwrap();
+        for enabled in [true, false] {
+            save_entry(&h, Entry::Project, Some("lab"), &obj(json!({ "pr": { "enabled": enabled, "base": "main" } })))
+                .unwrap();
+            let cfg = h.current();
+            let pr = &cfg.project("lab").unwrap().pr;
+            assert_eq!((pr.enabled, pr.base_of("api"), pr.base_of("web")), (enabled, "production", "main"));
+        }
 
         delete_entry(&h, Entry::Sender, "55771234@s.whatsapp.net").unwrap();
         assert_eq!(h.current().senders.len(), 1);
